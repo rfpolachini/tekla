@@ -1,0 +1,20 @@
+# Changelog
+
+Todas as alterações relevantes do **Tekla** são documentadas neste arquivo único.
+O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
+
+---
+
+## [1.0.0] - 2026-12-08
+
+### Adicionado
+- **Interface minimalista inspirada em máquina de escrever contemporânea** com dois temas nativos: **Papel (Claro)** e **Grafite (Escuro)**.
+- **Atalho global configurável** (`Ctrl + Alt + Espaço` por padrão) com abertura flutuante instantânea sobre qualquer aplicativo do Windows.
+- **Modo Reescrever PT-BR** com 4 tons rápidos (*Profissional leve*, *Mais direto*, *Mais leve* e *Só corrigir*) e perfil de estilo permanente editável nas Configurações.
+- **Barra de ajuste incremental** para refinar o resultado em linguagem natural (*"mais curto"*, *"tira o olá"*, *"mais firme"*) com **histórico de versões (`‹ 1/N ›`)** para voltar facilmente.
+- **Modo Traduzir EN ↔ PT-BR** com detecção automática de idioma, seleção direta (`PT → EN` / `EN → PT`) e registro *Natural* ou *Mais formal*.
+- **Integração com a API gratuita do Google Gemini** (`gemini-2.5-flash`) com **fallback automático para `gemini-2.5-flash-lite`** em caso de limite temporário.
+- **Fluxo de configuração inicial (onboarding)** com teste de chave da API em 1 clique.
+- **Ícone na bandeja do Windows** com menu rápido, instância única e opção (desmarcada por padrão) de iniciar com o Windows.
+- **Atualizador automático via GitHub Releases** com verificação silenciosa em segundo plano, notificação nativa do Windows e atualização em 1 clique.
+- **Automação CI/CD no GitHub Actions** para compilar `Tekla.exe` na nuvem e publicar Releases a cada nova tag.

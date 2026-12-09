@@ -1,0 +1,15 @@
+# Build outputs
+dist/
+*.exe
+*.pdb
+
+# Local user configs / secrets (never commit API keys)
+config.json
+.env
+*.user
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
