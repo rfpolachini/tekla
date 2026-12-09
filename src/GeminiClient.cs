@@ -1,9 +1,9 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -159,19 +159,41 @@ namespace Tekla
             return res;
         }
 
-        public async Task<GeminiResult> TestApiKeyAsync(string apiKey, string model, CancellationToken ct)
+        public async Task<GeminiResult> TestApiKeyAsync(AppConfig config, string apiKey, CancellationToken ct)
         {
-            AppConfig temp = new AppConfig();
-            temp.ApiKey = apiKey != null ? apiKey.Trim() : "";
-            temp.PrimaryModel = string.IsNullOrWhiteSpace(model) ? AppInfo.DefaultPrimaryModel : model.Trim();
-            temp.FallbackModel = AppInfo.DefaultFallbackModel;
+            string cleanKey = apiKey != null ? apiKey.Trim() : "";
+            if (string.IsNullOrEmpty(cleanKey))
+            {
+                return ErrorResult("Informe sua chave da API do Gemini.");
+            }
 
-            return await GenerateWithFallbackAsync(
-                temp,
+            // Discover active models enabled for this key so Tekla always picks working models
+            List<string> discovered = await DiscoverAvailableModelsAsync(cleanKey, ct).ConfigureAwait(false);
+            if (discovered.Count > 0)
+            {
+                config.PrimaryModel = discovered[0];
+                config.FallbackModel = discovered.Count > 1 ? discovered[1] : discovered[0];
+            }
+
+            AppConfig probe = new AppConfig();
+            probe.ApiKey = cleanKey;
+            probe.PrimaryModel = config.PrimaryModel;
+            probe.FallbackModel = config.FallbackModel;
+
+            GeminiResult res = await GenerateWithFallbackAsync(
+                probe,
                 "Responda apenas com a palavra: OK",
                 "Teste de conexao.",
                 0.0,
-                ct);
+                ct).ConfigureAwait(false);
+
+            if (res.Success)
+            {
+                config.PrimaryModel = probe.PrimaryModel;
+                config.FallbackModel = probe.FallbackModel;
+            }
+
+            return res;
         }
 
         private static string GetToneInstruction(RewriteTone tone)
@@ -201,6 +223,7 @@ namespace Tekla
                 return ErrorResult("Configure sua chave da API do Gemini nas Configurações.");
             }
 
+            string apiKey = config.ApiKey.Trim();
             string primary = string.IsNullOrWhiteSpace(config.PrimaryModel)
                 ? AppInfo.DefaultPrimaryModel
                 : config.PrimaryModel.Trim();
@@ -208,27 +231,203 @@ namespace Tekla
                 ? AppInfo.DefaultFallbackModel
                 : config.FallbackModel.Trim();
 
-            GeminiResult first = await CallModelAsync(config.ApiKey.Trim(), primary, systemPrompt, userText, temperature, ct);
+            GeminiResult first = await CallModelAsync(apiKey, primary, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
             if (first.Success)
             {
                 return first;
             }
 
-            // Automatic fallback on quota/overload (429 or 503) or model unavailable (404)
-            bool shouldFallback = (first.HttpStatusCode == 429 || first.HttpStatusCode == 503 || first.HttpStatusCode == 404)
-                && !string.Equals(primary, fallback, StringComparison.OrdinalIgnoreCase);
-
-            if (shouldFallback)
+            // Fail fast on auth errors (no point retrying models)
+            if (first.HttpStatusCode == 400 || first.HttpStatusCode == 401 || first.HttpStatusCode == 403)
             {
-                GeminiResult second = await CallModelAsync(config.ApiKey.Trim(), fallback, systemPrompt, userText, temperature, ct);
-                if (second.Success)
-                {
-                    return second;
-                }
-                return second;
+                return first;
             }
 
-            return first;
+            // Try configured fallback if different
+            GeminiResult lastError = first;
+            if ((first.HttpStatusCode == 429 || first.HttpStatusCode == 503 || first.HttpStatusCode == 404) &&
+                !string.Equals(primary, fallback, StringComparison.OrdinalIgnoreCase))
+            {
+                GeminiResult second = await CallModelAsync(apiKey, fallback, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
+                if (second.Success)
+                {
+                    if (first.HttpStatusCode == 404)
+                    {
+                        config.PrimaryModel = fallback;
+                        ConfigManager.Save(config);
+                    }
+                    return second;
+                }
+                lastError = second;
+            }
+
+            // Automatic model discovery if models returned 404 (deprecated/renamed) or quota exhausted
+            if (lastError.HttpStatusCode == 404 || lastError.HttpStatusCode == 429 || lastError.HttpStatusCode == 503)
+            {
+                List<string> discovered = await DiscoverAvailableModelsAsync(apiKey, ct).ConfigureAwait(false);
+                int tried = 0;
+                for (int i = 0; i < discovered.Count && tried < 4; i++)
+                {
+                    string candidate = discovered[i];
+                    if (string.Equals(candidate, primary, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(candidate, fallback, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    tried++;
+                    GeminiResult attempt = await CallModelAsync(apiKey, candidate, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
+                    if (attempt.Success)
+                    {
+                        // Persist discovered active models so future calls are instant
+                        config.PrimaryModel = candidate;
+                        for (int j = 0; j < discovered.Count; j++)
+                        {
+                            if (!string.Equals(discovered[j], candidate, StringComparison.OrdinalIgnoreCase))
+                            {
+                                config.FallbackModel = discovered[j];
+                                break;
+                            }
+                        }
+                        ConfigManager.Save(config);
+                        return attempt;
+                    }
+                    lastError = attempt;
+                    if (attempt.HttpStatusCode == 400 || attempt.HttpStatusCode == 401 || attempt.HttpStatusCode == 403)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return lastError;
+        }
+
+        private async Task<List<string>> DiscoverAvailableModelsAsync(string apiKey, CancellationToken ct)
+        {
+            List<string> results = new List<string>();
+            try
+            {
+                string url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    req.Headers.Add("x-goog-api-key", apiKey);
+                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            return results;
+                        }
+
+                        string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        JavaScriptSerializer serializer = new JavaScriptSerializer();
+                        serializer.MaxJsonLength = 4 * 1024 * 1024;
+                        Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                        if (root == null || !root.ContainsKey("models"))
+                        {
+                            return results;
+                        }
+
+                        object[] models = root["models"] as object[];
+                        if (models == null) return results;
+
+                        List<KeyValuePair<int, string>> scored = new List<KeyValuePair<int, string>>();
+                        for (int i = 0; i < models.Length; i++)
+                        {
+                            Dictionary<string, object> m = models[i] as Dictionary<string, object>;
+                            if (m == null || !m.ContainsKey("name") || m["name"] == null) continue;
+
+                            if (!SupportsGenerateContent(m)) continue;
+
+                            string id = m["name"].ToString();
+                            if (id.StartsWith("models/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                id = id.Substring(7);
+                            }
+
+                            int score = ScoreTextModel(id);
+                            if (score > 0)
+                            {
+                                scored.Add(new KeyValuePair<int, string>(score, id));
+                            }
+                        }
+
+                        scored.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b)
+                        {
+                            return b.Key.CompareTo(a.Key);
+                        });
+
+                        for (int i = 0; i < scored.Count; i++)
+                        {
+                            results.Add(scored[i].Value);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore discovery errors gracefully
+            }
+            return results;
+        }
+
+        private static bool SupportsGenerateContent(Dictionary<string, object> modelObj)
+        {
+            if (!modelObj.ContainsKey("supportedGenerationMethods")) return false;
+            object[] methods = modelObj["supportedGenerationMethods"] as object[];
+            if (methods == null) return false;
+            for (int i = 0; i < methods.Length; i++)
+            {
+                if (methods[i] != null && string.Equals(methods[i].ToString(), "generateContent", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int ScoreTextModel(string id)
+        {
+            string lower = id.ToLowerInvariant();
+            if (!lower.StartsWith("gemini-")) return 0;
+
+            string[] blocked = new string[]
+            {
+                "embedding", "imagen", "veo", "tts", "audio", "aqa",
+                "robotics", "computer-use", "image", "live", "vision",
+                "thinking-exp", "deep-research"
+            };
+            for (int i = 0; i < blocked.Length; i++)
+            {
+                if (lower.Contains(blocked[i])) return 0;
+            }
+
+            int score = 100;
+
+            // Parse major.minor version (e.g. gemini-3.8-flash -> 38, gemini-4-hydrogen -> 40)
+            Match match = Regex.Match(lower, @"gemini-(\d+)(?:\.(\d+))?");
+            if (match.Success)
+            {
+                int major = 0;
+                int minor = 0;
+                int.TryParse(match.Groups[1].Value, out major);
+                if (match.Groups[2].Success) int.TryParse(match.Groups[2].Value, out minor);
+                score += (major * 100) + (minor * 10);
+            }
+
+            // Favor fast, high-quota text models for instant rewriting/translation
+            if (lower.Contains("flash-lite")) score += 65;
+            else if (lower.Contains("flash")) score += 90;
+            else if (lower.Contains("hydrogen")) score += 85;
+            else if (lower.Contains("argon")) score += 70;
+            else if (lower.Contains("pro")) score += 45;
+
+            if (lower.EndsWith("-latest")) score += 15;
+            if (lower.Contains("preview")) score -= 8;
+            if (lower.Contains("exp")) score -= 18;
+            if (Regex.IsMatch(lower, @"-\d{3}$")) score -= 12; // Dated snapshot
+
+            return score;
         }
 
         private async Task<GeminiResult> CallModelAsync(
@@ -290,7 +489,7 @@ namespace Tekla
 
                         if (!resp.IsSuccessStatusCode)
                         {
-                            GeminiResult err = ErrorResult(FormatApiError(statusCode, respBody));
+                            GeminiResult err = ErrorResult(FormatApiError(serializer, statusCode, respBody));
                             err.HttpStatusCode = statusCode;
                             return err;
                         }
@@ -357,11 +556,11 @@ namespace Tekla
             return sb.ToString();
         }
 
-        private static string FormatApiError(int code, string body)
+        private static string FormatApiError(JavaScriptSerializer serializer, int code, string body)
         {
             if (code == 400 && body != null && body.IndexOf("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                return "Chave da API do Gemini inválida. Confira nas Configurações.";
+                return "Chave da API do Gemini inválida. Confira se copiou a chave completa do Google AI Studio.";
             }
             if (code == 401 || code == 403)
             {
@@ -375,7 +574,32 @@ namespace Tekla
             {
                 return "Servidores do Gemini ocupados no momento. Tente novamente em instantes.";
             }
+
+            string detail = ExtractApiErrorMessage(serializer, body);
+            if (!string.IsNullOrWhiteSpace(detail))
+            {
+                return string.Format("Erro do Gemini (HTTP {0}): {1}", code, detail);
+            }
             return string.Format("Erro da API do Gemini (HTTP {0}).", code);
+        }
+
+        private static string ExtractApiErrorMessage(JavaScriptSerializer serializer, string body)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(body)) return null;
+                Dictionary<string, object> root = serializer.DeserializeObject(body) as Dictionary<string, object>;
+                if (root == null || !root.ContainsKey("error")) return null;
+                Dictionary<string, object> err = root["error"] as Dictionary<string, object>;
+                if (err == null || !err.ContainsKey("message") || err["message"] == null) return null;
+                string msg = err["message"].ToString().Trim();
+                if (msg.Length > 140) msg = msg.Substring(0, 140) + "...";
+                return msg;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static GeminiResult ErrorResult(string message)

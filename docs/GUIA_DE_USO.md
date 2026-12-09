@@ -25,7 +25,7 @@ O Tekla usa a API gratuita do Google Gemini — **não exige cartão de crédito
 
 ### Restrições e Privacidade do Plano Gratuito
 - **Onde fica sua chave:** salva apenas localmente em `%AppData%\Tekla\config.json` (nunca vai para o GitHub).
-- **Cota gratuita:** o Google aplica limites por minuto e por dia (visíveis em *Rate Limits* no AI Studio). Caso o `gemini-2.5-flash` atinja o limite momentâneo, o Tekla alterna automaticamente para `gemini-2.5-flash-lite`.
+- **Cota gratuita e autodescoberta de modelos:** o Google aplica limites por minuto e por dia (visíveis em *Rate Limits* no AI Studio). O Tekla detecta automaticamente os modelos rápidos mais recentes ativos na sua conta (ex.: `gemini-3.8-flash` e `gemini-3.5-flash-lite`) e faz troca automática para um modelo reserva em caso de limite temporário ou atualização da API.
 - **Privacidade:** no nível gratuito da API do Gemini (fora da Europa), o Google pode usar textos enviados para melhorar os modelos. **Evite enviar senhas, dados bancários, CPFs ou informações sigilosas.**
 
 ---

@@ -1938,9 +1938,9 @@ namespace Tekla
 
             _btnOnboardSave.IsEnabled = false;
             _onboardStatus.Foreground = _theme.InkSecondary;
-            _onboardStatus.Text = "Testando conexão com o Gemini...";
+            _onboardStatus.Text = "Detectando modelos ativos e testando chave...";
 
-            GeminiResult test = await _gemini.TestApiKeyAsync(key, _config.PrimaryModel, CancellationToken.None);
+            GeminiResult test = await _gemini.TestApiKeyAsync(_config, key, CancellationToken.None);
             _btnOnboardSave.IsEnabled = true;
 
             if (test.Success)
@@ -1970,7 +1970,7 @@ namespace Tekla
             _chkCloseOnCopy.IsChecked = _config.CloseOnCopy;
             _chkStartup.IsChecked = ConfigManager.IsStartupEnabled();
             _settingsKeyStatus.Foreground = _theme.InkMuted;
-            _settingsKeyStatus.Text = "Modelo: " + _config.PrimaryModel + " (reserva: Flash-Lite)";
+            _settingsKeyStatus.Text = "Modelo ativo: " + _config.PrimaryModel + " (reserva: " + _config.FallbackModel + ")";
             UpdateSettingsThemeChips();
         }
 
@@ -1986,9 +1986,9 @@ namespace Tekla
 
             _btnTestKey.IsEnabled = false;
             _settingsKeyStatus.Foreground = _theme.InkSecondary;
-            _settingsKeyStatus.Text = "Testando chave...";
+            _settingsKeyStatus.Text = "Detectando modelos ativos e testando chave...";
 
-            GeminiResult test = await _gemini.TestApiKeyAsync(key, _config.PrimaryModel, CancellationToken.None);
+            GeminiResult test = await _gemini.TestApiKeyAsync(_config, key, CancellationToken.None);
             _btnTestKey.IsEnabled = true;
 
             if (test.Success)

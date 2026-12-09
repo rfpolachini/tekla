@@ -5,6 +5,14 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ---
 
+## [1.0.1] - 2026-12-09
+
+### Corrigido
+- **Erro `HTTP 404` com chaves novas do Gemini:** o Google descontinuou o acesso aos antigos endpoints `gemini-2.5-flash` para novas chaves. O Tekla agora usa os modelos atuais (`gemini-3.8-flash` / `gemini-3.5-flash-lite`) e conta com **autodescoberta automática via `/v1beta/models`** — ao testar a chave ou detectar qualquer `404`, ele seleciona automaticamente os melhores modelos rápidos ativos na sua conta.
+- Mensagens de erro da API do Gemini agora exibem o detalhe retornado pelo servidor para facilitar diagnósticos.
+
+---
+
 ## [1.0.0] - 2026-12-08
 
 ### Adicionado

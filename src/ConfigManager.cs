@@ -73,9 +73,11 @@ namespace Tekla
                     return defaults;
                 }
 
-                if (string.IsNullOrWhiteSpace(loaded.PrimaryModel))
+                if (string.IsNullOrWhiteSpace(loaded.PrimaryModel) ||
+                    loaded.PrimaryModel.StartsWith("gemini-2.5", StringComparison.OrdinalIgnoreCase))
                     loaded.PrimaryModel = AppInfo.DefaultPrimaryModel;
-                if (string.IsNullOrWhiteSpace(loaded.FallbackModel))
+                if (string.IsNullOrWhiteSpace(loaded.FallbackModel) ||
+                    loaded.FallbackModel.StartsWith("gemini-2.5", StringComparison.OrdinalIgnoreCase))
                     loaded.FallbackModel = AppInfo.DefaultFallbackModel;
                 if (string.IsNullOrWhiteSpace(loaded.StyleProfile))
                     loaded.StyleProfile = AppInfo.DefaultStyleProfile;
