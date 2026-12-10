@@ -620,6 +620,7 @@ namespace Tekla
             };
             _btnClear = CreateFlatButton("Limpar", 11.2, new Thickness(8, 2, 8, 2), 5);
             _btnClear.Tag = "SubtleButton";
+            _btnClear.ToolTip = "Limpar texto e resultado (Ctrl+L)";
             _btnClear.Visibility = Visibility.Collapsed;
             _btnClear.Click += delegate
             {
@@ -633,9 +634,9 @@ namespace Tekla
 
             _lblInputTitle = new TextBlock
             {
-                Text = "Original",
+                Text = "Escreva aqui",
                 FontSize = 11.5,
-                FontWeight = FontWeights.Medium,
+                FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
             inputTop.Children.Add(_lblInputTitle);
@@ -664,7 +665,21 @@ namespace Tekla
             {
                 bool empty = string.IsNullOrEmpty(_inputBox.Text);
                 _inputPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-                _btnClear.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+                if (empty && !string.IsNullOrEmpty(_resultBox.Text))
+                {
+                    ClearResultOnly();
+                }
+                UpdateClearButtonVisibility();
+            };
+            _inputBox.GotKeyboardFocus += delegate
+            {
+                _inputCard.BorderBrush = _theme.ActiveBorderBrush;
+                _inputCard.BorderThickness = new Thickness(1.4);
+            };
+            _inputBox.LostKeyboardFocus += delegate
+            {
+                _inputCard.BorderBrush = _theme.BorderBrush;
+                _inputCard.BorderThickness = new Thickness(1);
             };
             _inputBox.PreviewKeyDown += async delegate(object s, KeyEventArgs e)
             {
@@ -810,7 +825,7 @@ namespace Tekla
             StackPanel resTitleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _lblResultTitle = new TextBlock
             {
-                Text = "Reescrito",
+                Text = "Resultado · pronto para copiar",
                 FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 VerticalAlignment = VerticalAlignment.Center
@@ -852,15 +867,28 @@ namespace Tekla
                 FontSize = 14,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                AcceptsReturn = true,
+                AcceptsReturn = false,
+                IsReadOnly = true,
+                IsReadOnlyCaretVisible = false,
+                Cursor = Cursors.Arrow,
                 Padding = new Thickness(0, 1, 0, 1)
+            };
+            _resultBox.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (string.IsNullOrWhiteSpace(_resultBox.Text))
+                {
+                    e.Handled = true;
+                    _inputBox.Focus();
+                }
             };
             _resultBox.TextChanged += delegate
             {
                 bool empty = string.IsNullOrWhiteSpace(_resultBox.Text);
                 _resultPlaceholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+                _resultBox.Cursor = empty ? Cursors.Arrow : Cursors.IBeam;
                 _refineBar.IsEnabled = !empty;
                 _refineBar.Opacity = empty ? 0.55 : 1.0;
+                UpdateClearButtonVisibility();
             };
             resTextHost.Children.Add(_resultBox);
             resTextHost.Children.Add(_resultPlaceholder);
@@ -922,6 +950,7 @@ namespace Tekla
             _refineBox.TextChanged += delegate
             {
                 _refinePlaceholder.Visibility = string.IsNullOrEmpty(_refineBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                UpdateClearButtonVisibility();
             };
             _refineBox.KeyDown += async delegate(object s, KeyEventArgs e)
             {
@@ -1405,8 +1434,8 @@ namespace Tekla
             StyleAccentButton(_btnBannerUpdate);
 
             _inputCard.Background = _theme.CardBackground;
-            _inputCard.BorderBrush = _theme.BorderBrush;
-            _lblInputTitle.Foreground = _theme.InkSecondary;
+            _inputCard.BorderBrush = _inputBox.IsKeyboardFocused ? _theme.ActiveBorderBrush : _theme.BorderBrush;
+            _lblInputTitle.Foreground = _theme.InkPrimary;
             _inputBox.Foreground = _theme.InkPrimary;
             _inputBox.CaretBrush = _theme.InkPrimary;
             _inputBox.SelectionBrush = _theme.SelectionBg;
@@ -1414,7 +1443,7 @@ namespace Tekla
             _inputHint.Foreground = _theme.InkMuted;
             StylePrimaryInkButton(_btnProcess);
 
-            _resultCard.Background = _theme.CardBackground;
+            _resultCard.Background = _theme.ResultCardBackground;
             _resultCard.BorderBrush = _theme.BorderBrush;
             _lblResultTitle.Foreground = _theme.InkSecondary;
             _directionBadge.Background = _theme.RecessedBackground;
@@ -1578,7 +1607,7 @@ namespace Tekla
             _inputHint.Text = _isTranslateMode
                 ? "Enter para traduzir  ·  Shift+Enter nova linha"
                 : "Enter para melhorar  ·  Shift+Enter nova linha";
-            _lblResultTitle.Text = _isTranslateMode ? "Tradução" : "Reescrito";
+            _lblResultTitle.Text = _isTranslateMode ? "Tradução · pronta para copiar" : "Resultado · pronto para copiar";
             _inputPlaceholder.Text = _isTranslateMode
                 ? "Cole texto em português ou inglês para traduzir..."
                 : "Digite ou cole seu texto rápido aqui...";
@@ -1820,10 +1849,9 @@ namespace Tekla
             }
         }
 
-        private void ClearWorkspace()
+        private void ClearResultOnly()
         {
             CancelActiveRequest();
-            _inputBox.Text = "";
             _resultBox.Text = "";
             _refineBox.Text = "";
             _lastOriginalText = "";
@@ -1832,7 +1860,23 @@ namespace Tekla
             _directionBadge.Visibility = Visibility.Collapsed;
             UpdateHistoryUi();
             HideError();
-            SetStatus("Pronto", false);
+            UpdateClearButtonVisibility();
+        }
+
+        private void ClearWorkspace()
+        {
+            CancelActiveRequest();
+            _inputBox.Text = "";
+            ClearResultOnly();
+            SetStatus("Limpo", false);
+        }
+
+        private void UpdateClearButtonVisibility()
+        {
+            bool hasContent = !string.IsNullOrEmpty(_inputBox.Text) ||
+                              !string.IsNullOrEmpty(_resultBox.Text) ||
+                              !string.IsNullOrEmpty(_refineBox.Text);
+            _btnClear.Visibility = hasContent ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void CopyResultAndMaybeHide()
@@ -2160,6 +2204,14 @@ namespace Tekla
                 if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
                 {
                     SwitchMode(!_isTranslateMode);
+                    e.Handled = true;
+                    return;
+                }
+
+                if (e.Key == Key.L && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+                {
+                    ClearWorkspace();
+                    _inputBox.Focus();
                     e.Handled = true;
                     return;
                 }

@@ -42,6 +42,7 @@ O Tekla foi desenhado para funcionar em menos de 3 segundos sem tirar as mãos d
    - Digite um pedido rápido na barra inferior (ex.: *"deixa mais curto"*, *"tira a saudação"*) e aperte **`Enter`**.
    - Use as setinhas **`‹ 1/2 ›`** no canto do resultado para comparar ou voltar à versão anterior.
 5. Aperte **`Ctrl + Enter`** (ou clique no botão terracota **Copiar**) — o texto vai para a área de transferência e a janela recolhe automaticamente para você colar (`Ctrl + V`) onde estava.
+6. Para começar um texto do zero, clique em **Limpar** no topo do campo **Escreva aqui** (ou aperte **`Ctrl + L`**) — ele limpa a entrada, o resultado e o histórico de uma vez. *(A área de resultado fica bloqueada para digitação, evitando escrever no lugar errado.)*
 
 ---
 

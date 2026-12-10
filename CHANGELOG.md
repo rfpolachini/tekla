@@ -5,6 +5,15 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ---
 
+## [1.0.2] - 2026-12-10
+
+### Melhorado
+- **Campo de resultado somente leitura:** a área de resultado/tradução agora fica bloqueada para digitação (permitindo apenas visualizar, selecionar e copiar) e redireciona o cursor automaticamente para o campo de escrita caso clicada vazia.
+- **Separação visual mais clara entre entrada e saída:** o campo superior passa a se chamar **Escreva aqui** com destaque de borda ao focar, enquanto o campo inferior ganha fundo diferenciado e rótulo **Resultado · pronto para copiar** (ou **Tradução · pronta para copiar**).
+- **Limpeza unificada e automática:** o botão **Limpar** limpa entrada, resultado, ajuste fino e histórico de uma só vez; apagar todo o texto superior também limpa automaticamente o resultado antigo, e o novo atalho **`Ctrl + L`** limpa tudo pelo teclado.
+
+---
+
 ## [1.0.1] - 2026-12-09
 
 ### Corrigido

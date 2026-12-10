@@ -8,6 +8,7 @@ namespace Tekla
         public string Name { get; private set; }
         public SolidColorBrush WindowBackground { get; private set; }
         public SolidColorBrush CardBackground { get; private set; }
+        public SolidColorBrush ResultCardBackground { get; private set; }
         public SolidColorBrush RecessedBackground { get; private set; }
         public SolidColorBrush BorderBrush { get; private set; }
         public SolidColorBrush ActiveBorderBrush { get; private set; }
@@ -49,9 +50,10 @@ namespace Tekla
             t.Name = "paper";
             t.WindowBackground = Brush("#F6F3EC");
             t.CardBackground = Brush("#FCFBF8");
+            t.ResultCardBackground = Brush("#EFEBE2");
             t.RecessedBackground = Brush("#EAE5DB");
             t.BorderBrush = Brush("#DFD9CE");
-            t.ActiveBorderBrush = Brush("#B8B0A2");
+            t.ActiveBorderBrush = Brush("#9E9585");
             t.InkPrimary = Brush("#1C1B18");
             t.InkSecondary = Brush("#5E594F");
             t.InkMuted = Brush("#8C867B");
@@ -74,10 +76,11 @@ namespace Tekla
             ThemePalette t = new ThemePalette();
             t.Name = "graphite";
             t.WindowBackground = Brush("#1A1917");
-            t.CardBackground = Brush("#242320");
+            t.CardBackground = Brush("#262522");
+            t.ResultCardBackground = Brush("#1F1E1B");
             t.RecessedBackground = Brush("#131210");
             t.BorderBrush = Brush("#34322D");
-            t.ActiveBorderBrush = Brush("#565249");
+            t.ActiveBorderBrush = Brush("#666157");
             t.InkPrimary = Brush("#F3EFE6");
             t.InkSecondary = Brush("#ACA598");
             t.InkMuted = Brush("#777166");

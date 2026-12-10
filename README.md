@@ -45,6 +45,7 @@ Baixe o executável único (**~130 KB**, sem instalador e sem dependências exte
 | `Enter` | Melhorar / traduzir o texto imediatamente |
 | `Shift + Enter` | Inserir nova linha no campo de texto |
 | `Ctrl + Enter` | Copiar o resultado (e recolher a janela) |
+| `Ctrl + L` | Limpar texto de entrada, resultado e histórico |
 | `Ctrl + Tab` | Alternar entre *Reescrever PT-BR* e *Traduzir EN ↔ PT* |
 | `Esc` | Voltar das Configurações ou recolher para a bandeja |
 
