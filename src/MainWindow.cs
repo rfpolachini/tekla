@@ -127,6 +127,8 @@ namespace Tekla
         private Button _btnCaptureHotkey;
         private Button _btnThemePaper;
         private Button _btnThemeGraphite;
+        private Button _btnSpeedFast;
+        private Button _btnSpeedBalanced;
         private CheckBox _chkCloseOnCopy;
         private CheckBox _chkStartup;
         private TextBlock _settingsUpdateStatus;
@@ -1254,6 +1256,18 @@ namespace Tekla
             prefsGrid.Children.Add(themeCol);
             body.Children.Add(prefsGrid);
 
+            // 3b. Speed profile
+            body.Children.Add(CreateSectionTitle("Velocidade da IA"));
+            StackPanel speedRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+            _btnSpeedFast = CreateKeycapChip("Ultrarrápido (Flash-Lite)");
+            _btnSpeedFast.Click += async delegate { await SelectSpeedProfileAsync("fast"); };
+            _btnSpeedBalanced = CreateKeycapChip("Equilibrado (Flash)");
+            _btnSpeedBalanced.Margin = new Thickness(0);
+            _btnSpeedBalanced.Click += async delegate { await SelectSpeedProfileAsync("balanced"); };
+            speedRow.Children.Add(_btnSpeedFast);
+            speedRow.Children.Add(_btnSpeedBalanced);
+            body.Children.Add(speedRow);
+
             // 4. Behavior checkboxes
             body.Children.Add(CreateSectionTitle("Comportamento"));
             _chkCloseOnCopy = new CheckBox
@@ -1491,6 +1505,7 @@ namespace Tekla
             UpdateToneVisuals();
             UpdateTranslateVisuals();
             UpdateSettingsThemeChips();
+            UpdateSettingsSpeedChips();
         }
 
         private void ApplyTaggedVisuals(DependencyObject parent)
@@ -1644,6 +1659,35 @@ namespace Tekla
             StyleChipButton(_btnThemeGraphite, _config.Theme == "graphite");
         }
 
+        private void UpdateSettingsSpeedChips()
+        {
+            if (_btnSpeedFast == null || _btnSpeedBalanced == null) return;
+            bool isBalanced = _config.SpeedProfile == "balanced";
+            StyleChipButton(_btnSpeedFast, !isBalanced);
+            StyleChipButton(_btnSpeedBalanced, isBalanced);
+        }
+
+        private async Task SelectSpeedProfileAsync(string profile)
+        {
+            if (_config.SpeedProfile == profile) return;
+            _config.SpeedProfile = profile;
+            _config.PrimaryModel = "";
+            _config.FallbackModel = "";
+            UpdateSettingsSpeedChips();
+
+            if (!string.IsNullOrWhiteSpace(_config.ApiKey))
+            {
+                _settingsKeyStatus.Foreground = _theme.InkSecondary;
+                _settingsKeyStatus.Text = "Selecionando melhor modelo para este modo...";
+                string chosen = await _gemini.RefreshBestModelsAsync(_config, CancellationToken.None);
+                if (!string.IsNullOrEmpty(chosen))
+                {
+                    _settingsKeyStatus.Foreground = _theme.StatusReady;
+                    _settingsKeyStatus.Text = "Modelo ativo: " + _config.PrimaryModel + " (reserva: " + _config.FallbackModel + ")";
+                }
+            }
+        }
+
         private void UpdateShortcutDisplay()
         {
             string formatted = GlobalHotkey.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyKey);
@@ -1733,17 +1777,45 @@ namespace Tekla
                 _lastOriginalText = input;
                 _resultHistory.Clear();
                 _historyIndex = -1;
+                _resultBox.Text = "";
                 UpdateHistoryUi();
             }
+
+            _directionBadge.Visibility = Visibility.Collapsed;
+
+            Action<string> onPartial = delegate(string partial)
+            {
+                if (ct.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!ct.IsCancellationRequested)
+                    {
+                        _resultBox.Text = partial;
+                    }
+                }));
+            };
+
+            Action<string> onDir = delegate(string dir)
+            {
+                if (ct.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!ct.IsCancellationRequested && !string.IsNullOrEmpty(dir))
+                    {
+                        _directionBadgeText.Text = dir;
+                        _directionBadge.Visibility = Visibility.Visible;
+                    }
+                }));
+            };
 
             GeminiResult res;
             if (_isTranslateMode)
             {
-                res = await _gemini.TranslateAsync(_config, input, _translateDirection, _translateFormal, ct);
+                res = await _gemini.TranslateAsync(_config, input, _translateDirection, _translateFormal, onPartial, onDir, ct);
             }
             else
             {
-                res = await _gemini.RewritePortugueseAsync(_config, input, _activeTone, ct);
+                res = await _gemini.RewritePortugueseAsync(_config, input, _activeTone, onPartial, ct);
             }
 
             if (ct.IsCancellationRequested) return;
@@ -1763,14 +1835,11 @@ namespace Tekla
                     _directionBadge.Visibility = Visibility.Collapsed;
                 }
 
-                if (!string.IsNullOrEmpty(res.ModelUsed) &&
-                    res.ModelUsed.IndexOf("lite", StringComparison.OrdinalIgnoreCase) >= 0)
+                string timeTag = string.Format(System.Globalization.CultureInfo.GetCultureInfo("pt-BR"), "{0:0.0}s", res.ElapsedSeconds);
+                SetStatus("Pronto · " + timeTag, false);
+                if (!string.IsNullOrEmpty(res.ModelUsed))
                 {
-                    SetStatus("Pronto (Flash-Lite)", false);
-                }
-                else
-                {
-                    SetStatus("Pronto", false);
+                    _statusText.ToolTip = "Modelo: " + res.ModelUsed;
                 }
             }
             else
@@ -1793,8 +1862,20 @@ namespace Tekla
             HideError();
             SetBusyState(true, "Ajustando...");
 
+            Action<string> onPartial = delegate(string partial)
+            {
+                if (ct.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!ct.IsCancellationRequested)
+                    {
+                        _resultBox.Text = partial;
+                    }
+                }));
+            };
+
             string original = string.IsNullOrWhiteSpace(_lastOriginalText) ? _inputBox.Text.Trim() : _lastOriginalText;
-            GeminiResult res = await _gemini.RefineResultAsync(_config, original, current, instruction, _isTranslateMode, ct);
+            GeminiResult res = await _gemini.RefineResultAsync(_config, original, current, instruction, _isTranslateMode, onPartial, ct);
 
             if (ct.IsCancellationRequested) return;
 
@@ -1804,7 +1885,12 @@ namespace Tekla
             {
                 PushResultHistory(res.Text);
                 _refineBox.Text = "";
-                SetStatus("Ajustado", false);
+                string timeTag = string.Format(System.Globalization.CultureInfo.GetCultureInfo("pt-BR"), "{0:0.0}s", res.ElapsedSeconds);
+                SetStatus("Ajustado · " + timeTag, false);
+                if (!string.IsNullOrEmpty(res.ModelUsed))
+                {
+                    _statusText.ToolTip = "Modelo: " + res.ModelUsed;
+                }
             }
             else
             {
@@ -2014,8 +2100,11 @@ namespace Tekla
             _chkCloseOnCopy.IsChecked = _config.CloseOnCopy;
             _chkStartup.IsChecked = ConfigManager.IsStartupEnabled();
             _settingsKeyStatus.Foreground = _theme.InkMuted;
-            _settingsKeyStatus.Text = "Modelo ativo: " + _config.PrimaryModel + " (reserva: " + _config.FallbackModel + ")";
+            _settingsKeyStatus.Text = string.IsNullOrWhiteSpace(_config.PrimaryModel)
+                ? "Modelo: detecção automática (mais rápido)"
+                : "Modelo ativo: " + _config.PrimaryModel + " (reserva: " + _config.FallbackModel + ")";
             UpdateSettingsThemeChips();
+            UpdateSettingsSpeedChips();
         }
 
         private async Task TestSettingsApiKeyAsync()

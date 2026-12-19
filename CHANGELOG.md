@@ -5,6 +5,16 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ---
 
+## [1.0.3] - 2026-12-19
+
+### Performance e Melhorias
+- **Desativação / redução do modo de pensamento interno (`thinkingConfig`):** modelos Gemini recentes executavam raciocínio interno longo por padrão antes de responder; o Tekla agora envia `thinkingLevel: MINIMAL` (Gemini 3.x/4.x) ou `thinkingBudget: 0` (Gemini 2.5) com proteção automática caso algum modelo não aceite o parâmetro — reduzindo drasticamente o tempo de resposta.
+- **Streaming em tempo real (`streamGenerateContent` via SSE):** as palavras agora aparecem progressivamente na tela conforme são geradas, no estilo máquina de escrever, sem esperar o texto inteiro terminar.
+- **Seleção de modelo focada em velocidade + seletor nas Configurações:** prioriza modelos leves e rápidos (`Flash-Lite` / `Flash`), impede a escolha acidental de modelos pesados de raciocínio (`Pro`, `Carbon`, `Neon`) e adiciona o controle **Velocidade da IA** (*Ultrarrápido* ou *Equilibrado*) nas Configurações.
+- **Otimizações de rede no Windows** (`Expect100Continue = false`, `UseNagleAlgorithm = false`) e exibição do **tempo de resposta** no rodapé (`Pronto · 0,8s`, com o nome do modelo no tooltip).
+
+---
+
 ## [1.0.2] - 2026-12-10
 
 ### Melhorado

@@ -59,6 +59,7 @@ O Tekla foi desenhado para funcionar em menos de 3 segundos sem tirar as mãos d
 Clique no ícone de engrenagem **`⚙`** no topo direito (ou com o botão direito no ícone do Tekla perto do relógio → **Configurações**):
 
 - **Seu estilo padrão em PT-BR:** edite as instruções fixas que guiam todas as reescritas (ex.: evitar certas palavras, preferência por frases mais curtas, uso de pontuação).
+- **Velocidade da IA:** escolha entre **Ultrarrápido (Flash-Lite)** *(padrão — resposta quase imediata)* ou **Equilibrado (Flash)**. No rodapé da janela, o Tekla mostra o tempo de cada resposta (ex.: `Pronto · 0,8s`); passando o mouse por cima, você vê qual modelo respondeu.
 - **Atalho global:** clique em **Alterar** e pressione a combinação desejada (ex.: `Ctrl + Alt + Espaço`, `Alt + Q`, `Ctrl + Shift + T`).
 - **Aparência:** escolha entre **Papel (Claro)** e **Grafite (Escuro)** com aplicação imediata.
 - **Iniciar com o Windows:** desmarcado por padrão; ative apenas se quiser que o Tekla já abra discretamente na bandeja ao ligar o PC.

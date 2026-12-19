@@ -21,7 +21,7 @@ Documento técnico vivo descrevendo como o **Tekla** é estruturado, compilado e
 | `MainWindow.cs` | Interface WPF flutuante sem bordas: Onboarding, Workspace (Reescrever + Traduzir + Histórico + Refinamento) e Configurações inline |
 | `ThemePalette.cs` | Tokens de cor congelados (`Freezable`) para os temas **Papel (Claro)** e **Grafite (Escuro)** |
 | `GlobalHotkey.cs` | Interop Win32 (`RegisterHotKey` / `UnregisterHotKey`) via `HwndSource` e formatação amigável de teclas |
-| `GeminiClient.cs` | Cliente REST (`HttpClient` com TLS 1.2) para a API Gemini usando header `x-goog-api-key`, prompts especializados, **autodescoberta automática de modelos ativos** (`/v1beta/models`) e fallback automático em caso de limite |
+| `GeminiClient.cs` | Cliente REST (`HttpClient` com TLS 1.2, `Expect100Continue=false`, sem Nagle) com **streaming SSE em tempo real** (`:streamGenerateContent?alt=sse`), redução automática do modo de pensamento (`thinkingConfig`), **autodescoberta priorizando modelos rápidos** (`/v1beta/models`) e fallback automático |
 | `ConfigManager.cs` | Leitura/gravação segura de `%AppData%\Tekla\config.json` e registro opcional em `HKCU\...\Run` somente sob ação explícita do usuário |
 | `UpdateService.cs` | Consulta à API de GitHub Releases, comparação SemVer, validação de cabeçalho PE (`MZ`) e substituição atômica via script PowerShell temporário |
 | `IconFactory.cs` | Renderização vetorial GDI+ em tempo de execução para o ícone da bandeja (estado normal e estado com indicador terracota de atualização) |

@@ -10,6 +10,7 @@ namespace Tekla
         public string ApiKey { get; set; }
         public string PrimaryModel { get; set; }
         public string FallbackModel { get; set; }
+        public string SpeedProfile { get; set; }
         public string StyleProfile { get; set; }
         public uint HotkeyModifiers { get; set; }
         public uint HotkeyKey { get; set; }
@@ -25,6 +26,7 @@ namespace Tekla
             ApiKey = "";
             PrimaryModel = AppInfo.DefaultPrimaryModel;
             FallbackModel = AppInfo.DefaultFallbackModel;
+            SpeedProfile = "fast";
             StyleProfile = AppInfo.DefaultStyleProfile;
             HotkeyModifiers = GlobalHotkey.MOD_CONTROL | GlobalHotkey.MOD_ALT;
             HotkeyKey = GlobalHotkey.VK_SPACE;
@@ -73,12 +75,13 @@ namespace Tekla
                     return defaults;
                 }
 
-                if (string.IsNullOrWhiteSpace(loaded.PrimaryModel) ||
-                    loaded.PrimaryModel.StartsWith("gemini-2.5", StringComparison.OrdinalIgnoreCase))
-                    loaded.PrimaryModel = AppInfo.DefaultPrimaryModel;
-                if (string.IsNullOrWhiteSpace(loaded.FallbackModel) ||
-                    loaded.FallbackModel.StartsWith("gemini-2.5", StringComparison.OrdinalIgnoreCase))
-                    loaded.FallbackModel = AppInfo.DefaultFallbackModel;
+                if (loaded.SpeedProfile != "fast" && loaded.SpeedProfile != "balanced")
+                    loaded.SpeedProfile = "fast";
+
+                if (string.IsNullOrWhiteSpace(loaded.PrimaryModel) || IsLegacyOrSlowModel(loaded.PrimaryModel))
+                    loaded.PrimaryModel = "";
+                if (string.IsNullOrWhiteSpace(loaded.FallbackModel) || IsLegacyOrSlowModel(loaded.FallbackModel))
+                    loaded.FallbackModel = "";
                 if (string.IsNullOrWhiteSpace(loaded.StyleProfile))
                     loaded.StyleProfile = AppInfo.DefaultStyleProfile;
                 if (loaded.HotkeyKey == 0)
@@ -97,6 +100,20 @@ namespace Tekla
             {
                 return defaults;
             }
+        }
+
+        private static bool IsLegacyOrSlowModel(string model)
+        {
+            if (string.IsNullOrWhiteSpace(model)) return true;
+            string lower = model.ToLowerInvariant();
+            if (lower.StartsWith("gemini-2.5")) return true;
+            if (lower.Contains("-pro") || lower.Contains("carbon") ||
+                lower.Contains("neon") || lower.Contains("ultra") ||
+                lower.Contains("argon"))
+            {
+                return true;
+            }
+            return false;
         }
 
         public static void Save(AppConfig config)

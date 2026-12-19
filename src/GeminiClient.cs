@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -33,24 +35,34 @@ namespace Tekla
         public string ModelUsed { get; set; }
         public string ErrorMessage { get; set; }
         public int HttpStatusCode { get; set; }
+        public double ElapsedSeconds { get; set; }
     }
 
     public class GeminiClient
     {
         private static readonly HttpClient SharedHttp;
+        private static readonly HashSet<string> ModelsWithoutThinkingConfig;
+        private static readonly object SyncLock;
 
         static GeminiClient()
         {
-            // Enforce TLS 1.2 on .NET Framework 4.x
+            // Optimize .NET Framework 4.x HTTPS latency (TLS 1.2, no 100-Continue wait, no Nagle delay)
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+            ServicePointManager.Expect100Continue = false;
+            ServicePointManager.UseNagleAlgorithm = false;
+            ServicePointManager.DefaultConnectionLimit = 10;
+
             SharedHttp = new HttpClient();
-            SharedHttp.Timeout = TimeSpan.FromSeconds(35);
+            SharedHttp.Timeout = TimeSpan.FromSeconds(30);
+            ModelsWithoutThinkingConfig = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            SyncLock = new object();
         }
 
         public async Task<GeminiResult> RewritePortugueseAsync(
             AppConfig config,
             string inputText,
             RewriteTone tone,
+            Action<string> onPartialText,
             CancellationToken ct)
         {
             string toneInstruction = GetToneInstruction(tone);
@@ -59,17 +71,12 @@ namespace Tekla
                 : config.StyleProfile.Trim();
 
             string systemPrompt =
-                "Voce e um editor especialista em Portugues do Brasil (PT-BR). " +
-                "O usuario escreve rapido e pode cometer erros de digitacao, abreviacoes informais (vc, pq, hj, tb, agente), falta de pontuacao ou frases soltas. " +
-                "Sua tarefa e entender exatamente a intencao do usuario e entregar o texto pronto para enviar.\n\n" +
-                "Regras obrigatorias:\n" +
-                "1. Portugues do Brasil impecavel (ortografia, acentuacao, crase, concordancia, regencia e pontuacao).\n" +
-                "2. Preserve fielmente o sentido, fatos, datas, nomes e intencao originais. Nunca invente informacoes.\n" +
-                "3. Estilo solicitado agora: " + toneInstruction + "\n" +
-                "4. Preferencias fixas de estilo do usuario: " + userStyle + "\n" +
-                "5. Retorne APENAS o texto final pronto para copiar e enviar. Nao inclua saudacoes extras, explicacoes, aspas em volta nem prefixos como 'Aqui esta:'.";
+                "Editor de Portugues do Brasil (PT-BR). Entenda textos digitados rapido (abreviacoes como vc, pq, hj, tb, agente) e reescreva com gramatica, crase e pontuacao impecaveis, mantendo fielmente sentido, fatos e nomes.\n" +
+                "Tom: " + toneInstruction + "\n" +
+                "Estilo do usuario: " + userStyle + "\n" +
+                "Responda APENAS com o texto final pronto para enviar (sem explicacoes nem aspas).";
 
-            return await GenerateWithFallbackAsync(config, systemPrompt, inputText, 0.35, ct);
+            return await GenerateWithFallbackAsync(config, systemPrompt, inputText, 0.3, false, onPartialText, null, ct);
         }
 
         public async Task<GeminiResult> RefineResultAsync(
@@ -78,25 +85,21 @@ namespace Tekla
             string currentResult,
             string instruction,
             bool isTranslation,
+            Action<string> onPartialText,
             CancellationToken ct)
         {
-            string contextRole = isTranslation
-                ? "Voce e um tradutor e editor bilingue (PT-BR / Ingles). Ajuste a traducao atual conforme o pedido do usuario, mantendo naturalidade e precisao."
-                : "Voce e um editor especialista em Portugues do Brasil (PT-BR). Ajuste o texto atual conforme o pedido do usuario, mantendo gramatica impecavel e naturalidade.";
+            string role = isTranslation
+                ? "Tradutor bilingue PT-BR/Ingles. Ajuste a traducao conforme pedido, mantendo naturalidade."
+                : "Editor de PT-BR. Ajuste o texto atual conforme pedido, mantendo gramatica impecavel e fatos do original.";
 
-            string systemPrompt =
-                contextRole + "\n" +
-                "Regras:\n" +
-                "1. Aplique exatamente o ajuste pedido pelo usuario.\n" +
-                "2. Preserve as informacoes reais do texto original.\n" +
-                "3. Retorne APENAS o texto final ajustado, sem comentarios, sem aspas extras e sem explicacoes.";
+            string systemPrompt = role + " Responda APENAS com o texto final ajustado, sem explicacoes nem aspas.";
 
             string prompt =
-                "Texto original:\n" + originalText + "\n\n" +
-                "Versao atual:\n" + currentResult + "\n\n" +
-                "Ajuste pedido:\n" + instruction;
+                "Original:\n" + originalText + "\n\n" +
+                "Atual:\n" + currentResult + "\n\n" +
+                "Ajuste:\n" + instruction;
 
-            return await GenerateWithFallbackAsync(config, systemPrompt, prompt, 0.35, ct);
+            return await GenerateWithFallbackAsync(config, systemPrompt, prompt, 0.3, false, onPartialText, null, ct);
         }
 
         public async Task<GeminiResult> TranslateAsync(
@@ -104,54 +107,40 @@ namespace Tekla
             string inputText,
             TranslateDirection direction,
             bool formalTone,
+            Action<string> onPartialText,
+            Action<string> onDirectionDetected,
             CancellationToken ct)
         {
             string register = formalTone
-                ? "Tom profissional mais formal e polido."
-                : "Tom profissional leve, natural e idiomatico (como falantes nativos escrevem no trabalho no dia a dia).";
+                ? "Tom profissional mais formal."
+                : "Tom profissional leve e natural no trabalho.";
 
             string dirRule;
             bool expectHeader = false;
             if (direction == TranslateDirection.PtToEn)
             {
-                dirRule = "Traduza do Portugues do Brasil para o Ingles (US) natural. Entenda abreviacoes ou digitacao rapida em PT-BR antes de traduzir.";
+                dirRule = "Traduza de PT-BR (entendendo digitacao rapida/abreviacoes) para Ingles (US) natural.";
             }
             else if (direction == TranslateDirection.EnToPt)
             {
-                dirRule = "Traduza do Ingles para o Portugues do Brasil natural e fluente.";
+                dirRule = "Traduza de Ingles para PT-BR natural e fluente.";
             }
             else
             {
                 expectHeader = true;
                 dirRule =
-                    "Detecte automaticamente o idioma do texto:\n" +
-                    "- Se estiver em Portugues, traduza para Ingles (US) natural e comece a resposta EXATAMENTE com a linha: [PT->EN]\n" +
-                    "- Se estiver em Ingles, traduza para Portugues do Brasil natural e comece a resposta EXATAMENTE com a linha: [EN->PT]\n" +
-                    "Na linha seguinte, coloque APENAS a traducao final.";
+                    "Detecte o idioma: se PT-BR traduza para Ingles (US) comecando exatamente com [PT->EN] na primeira linha; " +
+                    "se Ingles traduza para PT-BR comecando exatamente com [EN->PT] na primeira linha. Depois coloque apenas a traducao.";
             }
 
             string systemPrompt =
-                "Voce e um tradutor bilingue especialista em Portugues do Brasil e Ingles.\n" +
-                dirRule + "\n" +
-                "Estilo: " + register + "\n" +
-                "Nao inclua explicacoes, comentarios ou aspas extras.";
+                "Tradutor bilingue PT-BR <-> Ingles. " + dirRule + " " + register +
+                " Retorne apenas a traducao (sem comentarios nem aspas).";
 
-            GeminiResult res = await GenerateWithFallbackAsync(config, systemPrompt, inputText, 0.25, ct);
-            if (res.Success && expectHeader && !string.IsNullOrEmpty(res.Text))
-            {
-                string trimmed = res.Text.Trim();
-                if (trimmed.StartsWith("[PT->EN]", StringComparison.OrdinalIgnoreCase))
-                {
-                    res.DetectedDirection = "PT → EN";
-                    res.Text = trimmed.Substring(8).Trim();
-                }
-                else if (trimmed.StartsWith("[EN->PT]", StringComparison.OrdinalIgnoreCase))
-                {
-                    res.DetectedDirection = "EN → PT";
-                    res.Text = trimmed.Substring(8).Trim();
-                }
-            }
-            else if (res.Success)
+            GeminiResult res = await GenerateWithFallbackAsync(
+                config, systemPrompt, inputText, 0.2, expectHeader, onPartialText, onDirectionDetected, ct);
+
+            if (res.Success && !expectHeader)
             {
                 res.DetectedDirection = direction == TranslateDirection.PtToEn ? "PT → EN" : "EN → PT";
             }
@@ -167,8 +156,8 @@ namespace Tekla
                 return ErrorResult("Informe sua chave da API do Gemini.");
             }
 
-            // Discover active models enabled for this key so Tekla always picks working models
-            List<string> discovered = await DiscoverAvailableModelsAsync(cleanKey, ct).ConfigureAwait(false);
+            bool preferLite = config == null || config.SpeedProfile != "balanced";
+            List<string> discovered = await DiscoverAvailableModelsAsync(cleanKey, preferLite, ct).ConfigureAwait(false);
             if (discovered.Count > 0)
             {
                 config.PrimaryModel = discovered[0];
@@ -177,14 +166,18 @@ namespace Tekla
 
             AppConfig probe = new AppConfig();
             probe.ApiKey = cleanKey;
-            probe.PrimaryModel = config.PrimaryModel;
-            probe.FallbackModel = config.FallbackModel;
+            probe.SpeedProfile = config.SpeedProfile;
+            probe.PrimaryModel = string.IsNullOrWhiteSpace(config.PrimaryModel) ? AppInfo.DefaultPrimaryModel : config.PrimaryModel;
+            probe.FallbackModel = string.IsNullOrWhiteSpace(config.FallbackModel) ? AppInfo.DefaultFallbackModel : config.FallbackModel;
 
             GeminiResult res = await GenerateWithFallbackAsync(
                 probe,
-                "Responda apenas com a palavra: OK",
-                "Teste de conexao.",
+                "Responda apenas: OK",
+                "Teste.",
                 0.0,
+                false,
+                null,
+                null,
                 ct).ConfigureAwait(false);
 
             if (res.Success)
@@ -196,16 +189,34 @@ namespace Tekla
             return res;
         }
 
+        public async Task<string> RefreshBestModelsAsync(AppConfig config, CancellationToken ct)
+        {
+            if (config == null || string.IsNullOrWhiteSpace(config.ApiKey))
+            {
+                return null;
+            }
+            bool preferLite = config.SpeedProfile != "balanced";
+            List<string> discovered = await DiscoverAvailableModelsAsync(config.ApiKey.Trim(), preferLite, ct).ConfigureAwait(false);
+            if (discovered.Count > 0)
+            {
+                config.PrimaryModel = discovered[0];
+                config.FallbackModel = discovered.Count > 1 ? discovered[1] : discovered[0];
+                ConfigManager.Save(config);
+                return config.PrimaryModel;
+            }
+            return null;
+        }
+
         private static string GetToneInstruction(RewriteTone tone)
         {
             switch (tone)
             {
                 case RewriteTone.MaisDireto:
-                    return "Profissional, direto ao ponto e conciso. Corte palavras desnecessarias mantendo clareza e educacao.";
+                    return "Profissional, conciso e direto ao ponto, mantendo educacao.";
                 case RewriteTone.MaisLeve:
-                    return "Natural, leve, acolhedor e fluido, com portugues correto, perfeito para conversa rapida de trabalho.";
+                    return "Natural, leve, caloroso e fluido, ideal para conversa rapida de trabalho.";
                 case RewriteTone.SoCorrigir:
-                    return "Apenas correcao cirurgica de ortografia, acentuacao, crase, pontuacao e concordancia. Preserve ao maximo o vocabulario e o ritmo originais.";
+                    return "Correcao cirurgica de ortografia, acentuacao, crase, pontuacao e concordancia, preservando ao maximo as palavras originais.";
                 default:
                     return "Profissional leve: claro, bem estruturado e confiante, mas humano e sem formalidade excessiva.";
             }
@@ -216,6 +227,9 @@ namespace Tekla
             string systemPrompt,
             string userText,
             double temperature,
+            bool expectDirectionHeader,
+            Action<string> onPartialText,
+            Action<string> onDirectionDetected,
             CancellationToken ct)
         {
             if (config == null || string.IsNullOrWhiteSpace(config.ApiKey))
@@ -223,32 +237,51 @@ namespace Tekla
                 return ErrorResult("Configure sua chave da API do Gemini nas Configurações.");
             }
 
+            Stopwatch sw = Stopwatch.StartNew();
             string apiKey = config.ApiKey.Trim();
-            string primary = string.IsNullOrWhiteSpace(config.PrimaryModel)
-                ? AppInfo.DefaultPrimaryModel
-                : config.PrimaryModel.Trim();
+            bool preferLite = config.SpeedProfile != "balanced";
+
+            // If primary model is empty (e.g., migrated from slow model), auto-discover fastest active model first
+            if (string.IsNullOrWhiteSpace(config.PrimaryModel))
+            {
+                List<string> initialModels = await DiscoverAvailableModelsAsync(apiKey, preferLite, ct).ConfigureAwait(false);
+                if (initialModels.Count > 0)
+                {
+                    config.PrimaryModel = initialModels[0];
+                    config.FallbackModel = initialModels.Count > 1 ? initialModels[1] : initialModels[0];
+                    ConfigManager.Save(config);
+                }
+                else
+                {
+                    config.PrimaryModel = AppInfo.DefaultPrimaryModel;
+                    config.FallbackModel = AppInfo.DefaultFallbackModel;
+                }
+            }
+
+            string primary = config.PrimaryModel.Trim();
             string fallback = string.IsNullOrWhiteSpace(config.FallbackModel)
                 ? AppInfo.DefaultFallbackModel
                 : config.FallbackModel.Trim();
 
-            GeminiResult first = await CallModelAsync(apiKey, primary, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
+            GeminiResult first = await CallModelSmartAsync(
+                apiKey, primary, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
             if (first.Success)
             {
+                first.ElapsedSeconds = sw.Elapsed.TotalSeconds;
                 return first;
             }
 
-            // Fail fast on auth errors (no point retrying models)
             if (first.HttpStatusCode == 400 || first.HttpStatusCode == 401 || first.HttpStatusCode == 403)
             {
                 return first;
             }
 
-            // Try configured fallback if different
             GeminiResult lastError = first;
             if ((first.HttpStatusCode == 429 || first.HttpStatusCode == 503 || first.HttpStatusCode == 404) &&
                 !string.Equals(primary, fallback, StringComparison.OrdinalIgnoreCase))
             {
-                GeminiResult second = await CallModelAsync(apiKey, fallback, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
+                GeminiResult second = await CallModelSmartAsync(
+                    apiKey, fallback, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
                 if (second.Success)
                 {
                     if (first.HttpStatusCode == 404)
@@ -256,15 +289,15 @@ namespace Tekla
                         config.PrimaryModel = fallback;
                         ConfigManager.Save(config);
                     }
+                    second.ElapsedSeconds = sw.Elapsed.TotalSeconds;
                     return second;
                 }
                 lastError = second;
             }
 
-            // Automatic model discovery if models returned 404 (deprecated/renamed) or quota exhausted
             if (lastError.HttpStatusCode == 404 || lastError.HttpStatusCode == 429 || lastError.HttpStatusCode == 503)
             {
-                List<string> discovered = await DiscoverAvailableModelsAsync(apiKey, ct).ConfigureAwait(false);
+                List<string> discovered = await DiscoverAvailableModelsAsync(apiKey, preferLite, ct).ConfigureAwait(false);
                 int tried = 0;
                 for (int i = 0; i < discovered.Count && tried < 4; i++)
                 {
@@ -276,10 +309,10 @@ namespace Tekla
                     }
 
                     tried++;
-                    GeminiResult attempt = await CallModelAsync(apiKey, candidate, systemPrompt, userText, temperature, ct).ConfigureAwait(false);
+                    GeminiResult attempt = await CallModelSmartAsync(
+                        apiKey, candidate, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
                     if (attempt.Success)
                     {
-                        // Persist discovered active models so future calls are instant
                         config.PrimaryModel = candidate;
                         for (int j = 0; j < discovered.Count; j++)
                         {
@@ -290,6 +323,7 @@ namespace Tekla
                             }
                         }
                         ConfigManager.Save(config);
+                        attempt.ElapsedSeconds = sw.Elapsed.TotalSeconds;
                         return attempt;
                     }
                     lastError = attempt;
@@ -303,7 +337,46 @@ namespace Tekla
             return lastError;
         }
 
-        private async Task<List<string>> DiscoverAvailableModelsAsync(string apiKey, CancellationToken ct)
+        private async Task<GeminiResult> CallModelSmartAsync(
+            string apiKey,
+            string model,
+            string systemPrompt,
+            string userText,
+            double temperature,
+            bool expectDirectionHeader,
+            Action<string> onPartialText,
+            Action<string> onDirectionDetected,
+            CancellationToken ct)
+        {
+            bool useThinkingConfig;
+            lock (SyncLock)
+            {
+                useThinkingConfig = !ModelsWithoutThinkingConfig.Contains(model);
+            }
+
+            bool useStream = onPartialText != null;
+            GeminiResult res = useStream
+                ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false)
+                : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, ct).ConfigureAwait(false);
+
+            // Auto-recover if a specific model rejects thinkingConfig with HTTP 400
+            if (!res.Success && useThinkingConfig && res.HttpStatusCode == 400 &&
+                res.ErrorMessage != null &&
+                res.ErrorMessage.IndexOf("thinking", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                lock (SyncLock)
+                {
+                    ModelsWithoutThinkingConfig.Add(model);
+                }
+                res = useStream
+                    ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false)
+                    : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, ct).ConfigureAwait(false);
+            }
+
+            return res;
+        }
+
+        private async Task<List<string>> DiscoverAvailableModelsAsync(string apiKey, bool preferLite, CancellationToken ct)
         {
             List<string> results = new List<string>();
             try
@@ -336,7 +409,6 @@ namespace Tekla
                         {
                             Dictionary<string, object> m = models[i] as Dictionary<string, object>;
                             if (m == null || !m.ContainsKey("name") || m["name"] == null) continue;
-
                             if (!SupportsGenerateContent(m)) continue;
 
                             string id = m["name"].ToString();
@@ -345,7 +417,7 @@ namespace Tekla
                                 id = id.Substring(7);
                             }
 
-                            int score = ScoreTextModel(id);
+                            int score = ScoreTextModel(id, preferLite);
                             if (score > 0)
                             {
                                 scored.Add(new KeyValuePair<int, string>(score, id));
@@ -386,7 +458,7 @@ namespace Tekla
             return false;
         }
 
-        private static int ScoreTextModel(string id)
+        private static int ScoreTextModel(string id, bool preferLite)
         {
             string lower = id.ToLowerInvariant();
             if (!lower.StartsWith("gemini-")) return 0;
@@ -395,16 +467,43 @@ namespace Tekla
             {
                 "embedding", "imagen", "veo", "tts", "audio", "aqa",
                 "robotics", "computer-use", "image", "live", "vision",
-                "thinking-exp", "deep-research"
+                "thinking", "deep-research", "2.0-pro", "1.0", "1.5"
             };
             for (int i = 0; i < blocked.Length; i++)
             {
                 if (lower.Contains(blocked[i])) return 0;
             }
 
-            int score = 100;
+            // Tier by speed class FIRST so heavy reasoning models never outrank fast Flash/Lite models
+            int tierScore;
+            if (lower.Contains("flash-lite"))
+            {
+                tierScore = preferLite ? 1200 : 1020;
+            }
+            else if (lower.Contains("flash"))
+            {
+                tierScore = preferLite ? 1050 : 1200;
+            }
+            else if (lower.Contains("hydrogen"))
+            {
+                tierScore = preferLite ? 980 : 1120;
+            }
+            else if (lower.Contains("argon"))
+            {
+                tierScore = 400;
+            }
+            else if (lower.Contains("pro") || lower.Contains("neon") || lower.Contains("carbon") || lower.Contains("ultra"))
+            {
+                // Heavy reasoning models: only as absolute last resort
+                tierScore = 150;
+            }
+            else
+            {
+                tierScore = 500;
+            }
 
-            // Parse major.minor version (e.g. gemini-3.8-flash -> 38, gemini-4-hydrogen -> 40)
+            // Version bonus within same speed tier
+            int versionScore = 0;
             Match match = Regex.Match(lower, @"gemini-(\d+)(?:\.(\d+))?");
             if (match.Success)
             {
@@ -412,103 +511,210 @@ namespace Tekla
                 int minor = 0;
                 int.TryParse(match.Groups[1].Value, out major);
                 if (match.Groups[2].Success) int.TryParse(match.Groups[2].Value, out minor);
-                score += (major * 100) + (minor * 10);
+                versionScore = (major * 25) + (minor * 3);
             }
 
-            // Favor fast, high-quota text models for instant rewriting/translation
-            if (lower.Contains("flash-lite")) score += 65;
-            else if (lower.Contains("flash")) score += 90;
-            else if (lower.Contains("hydrogen")) score += 85;
-            else if (lower.Contains("argon")) score += 70;
-            else if (lower.Contains("pro")) score += 45;
+            int score = tierScore + versionScore;
 
-            if (lower.EndsWith("-latest")) score += 15;
-            if (lower.Contains("preview")) score -= 8;
+            if (lower.EndsWith("-latest")) score += 12;
+            if (lower.Contains("preview")) score -= 6;
             if (lower.Contains("exp")) score -= 18;
-            if (Regex.IsMatch(lower, @"-\d{3}$")) score -= 12; // Dated snapshot
+            if (Regex.IsMatch(lower, @"-\d{3}$")) score -= 10;
 
             return score;
         }
 
-        private async Task<GeminiResult> CallModelAsync(
+        private static string BuildPayloadJson(
+            string model,
+            string systemPrompt,
+            string userText,
+            double temperature,
+            bool includeThinkingConfig)
+        {
+            Dictionary<string, object> genConfig = new Dictionary<string, object>();
+            genConfig["temperature"] = temperature;
+            genConfig["maxOutputTokens"] = 1024;
+
+            if (includeThinkingConfig)
+            {
+                Dictionary<string, object> thinkingConfig = BuildMinimalThinkingConfig(model);
+                if (thinkingConfig != null)
+                {
+                    genConfig["thinkingConfig"] = thinkingConfig;
+                }
+            }
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["systemInstruction"] = new Dictionary<string, object>
+            {
+                {
+                    "parts", new object[]
+                    {
+                        new Dictionary<string, object> { { "text", systemPrompt } }
+                    }
+                }
+            };
+            payload["contents"] = new object[]
+            {
+                new Dictionary<string, object>
+                {
+                    { "role", "user" },
+                    {
+                        "parts", new object[]
+                        {
+                            new Dictionary<string, object> { { "text", userText } }
+                        }
+                    }
+                }
+            };
+            payload["generationConfig"] = genConfig;
+
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = 4 * 1024 * 1024;
+            return serializer.Serialize(payload);
+        }
+
+        private static Dictionary<string, object> BuildMinimalThinkingConfig(string model)
+        {
+            string lower = (model ?? "").ToLowerInvariant();
+            if (lower.Contains("2.5"))
+            {
+                Dictionary<string, object> cfg = new Dictionary<string, object>();
+                cfg["thinkingBudget"] = 0;
+                return cfg;
+            }
+            if (lower.Contains("gemini-3") || lower.Contains("gemini-4") || lower.Contains("flash"))
+            {
+                Dictionary<string, object> cfg = new Dictionary<string, object>();
+                cfg["thinkingLevel"] = "MINIMAL";
+                return cfg;
+            }
+            return null;
+        }
+
+        private async Task<GeminiResult> CallModelStreamAsync(
             string apiKey,
             string model,
             string systemPrompt,
             string userText,
             double temperature,
+            bool includeThinkingConfig,
+            bool expectDirectionHeader,
+            Action<string> onPartialText,
+            Action<string> onDirectionDetected,
             CancellationToken ct)
         {
-            int statusCode = 0;
             try
             {
                 string url = string.Format(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent",
+                    "https://generativelanguage.googleapis.com/v1beta/models/{0}:streamGenerateContent?alt=sse",
                     Uri.EscapeDataString(model));
 
-                Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["systemInstruction"] = new Dictionary<string, object>
-                {
-                    {
-                        "parts", new object[]
-                        {
-                            new Dictionary<string, object> { { "text", systemPrompt } }
-                        }
-                    }
-                };
-                payload["contents"] = new object[]
-                {
-                    new Dictionary<string, object>
-                    {
-                        { "role", "user" },
-                        {
-                            "parts", new object[]
-                            {
-                                new Dictionary<string, object> { { "text", userText } }
-                            }
-                        }
-                    }
-                };
-                payload["generationConfig"] = new Dictionary<string, object>
-                {
-                    { "temperature", temperature }
-                };
-
+                string bodyJson = BuildPayloadJson(model, systemPrompt, userText, temperature, includeThinkingConfig);
                 JavaScriptSerializer serializer = new JavaScriptSerializer();
                 serializer.MaxJsonLength = 4 * 1024 * 1024;
-                string bodyJson = serializer.Serialize(payload);
 
                 using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url))
                 {
                     req.Headers.Add("x-goog-api-key", apiKey);
                     req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
 
-                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                     {
-                        statusCode = (int)resp.StatusCode;
-                        string respBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-
+                        int statusCode = (int)resp.StatusCode;
                         if (!resp.IsSuccessStatusCode)
                         {
-                            GeminiResult err = ErrorResult(FormatApiError(serializer, statusCode, respBody));
+                            string errBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            GeminiResult err = ErrorResult(FormatApiError(serializer, statusCode, errBody));
                             err.HttpStatusCode = statusCode;
                             return err;
                         }
 
-                        string extracted = ExtractResponseText(serializer, respBody);
-                        if (string.IsNullOrWhiteSpace(extracted))
+                        StringBuilder rawBuilder = new StringBuilder();
+                        string detectedDir = null;
+                        bool headerResolved = !expectDirectionHeader;
+
+                        using (Stream stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                        {
+                            while (!reader.EndOfStream)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                                if (string.IsNullOrWhiteSpace(line)) continue;
+                                if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+
+                                string dataJson = line.Substring(5).Trim();
+                                if (string.IsNullOrEmpty(dataJson) || dataJson == "[DONE]") continue;
+
+                                string chunk = ExtractResponseText(serializer, dataJson);
+                                if (string.IsNullOrEmpty(chunk)) continue;
+
+                                rawBuilder.Append(chunk);
+                                string currentRaw = rawBuilder.ToString();
+
+                                if (!headerResolved)
+                                {
+                                    string trimmedStart = currentRaw.TrimStart();
+                                    if (trimmedStart.Length < 8 && trimmedStart.StartsWith("["))
+                                    {
+                                        // Wait for complete [PT->EN] or [EN->PT] tag before streaming
+                                        continue;
+                                    }
+
+                                    if (trimmedStart.StartsWith("[PT->EN]", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        detectedDir = "PT → EN";
+                                        headerResolved = true;
+                                        if (onDirectionDetected != null) onDirectionDetected(detectedDir);
+                                    }
+                                    else if (trimmedStart.StartsWith("[EN->PT]", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        detectedDir = "EN → PT";
+                                        headerResolved = true;
+                                        if (onDirectionDetected != null) onDirectionDetected(detectedDir);
+                                    }
+                                    else
+                                    {
+                                        headerResolved = true;
+                                    }
+                                }
+
+                                if (headerResolved && onPartialText != null)
+                                {
+                                    string display = StripDirectionTag(currentRaw);
+                                    if (!string.IsNullOrEmpty(display))
+                                    {
+                                        onPartialText(display);
+                                    }
+                                }
+                            }
+                        }
+
+                        string finalRaw = rawBuilder.ToString().Trim();
+                        if (string.IsNullOrWhiteSpace(finalRaw))
                         {
                             return ErrorResult("O Gemini retornou uma resposta vazia. Tente reformular o texto.");
                         }
 
+                        if (expectDirectionHeader && string.IsNullOrEmpty(detectedDir))
+                        {
+                            if (finalRaw.StartsWith("[PT->EN]", StringComparison.OrdinalIgnoreCase))
+                                detectedDir = "PT → EN";
+                            else if (finalRaw.StartsWith("[EN->PT]", StringComparison.OrdinalIgnoreCase))
+                                detectedDir = "EN → PT";
+                        }
+
                         GeminiResult ok = new GeminiResult();
                         ok.Success = true;
-                        ok.Text = extracted.Trim();
+                        ok.Text = StripDirectionTag(finalRaw).Trim();
+                        ok.DetectedDirection = detectedDir;
                         ok.ModelUsed = model;
                         return ok;
                     }
                 }
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
                 if (ct.IsCancellationRequested)
                 {
@@ -524,6 +730,98 @@ namespace Tekla
             {
                 return ErrorResult("Erro inesperado: " + ex.Message);
             }
+        }
+
+        private async Task<GeminiResult> CallModelOnceAsync(
+            string apiKey,
+            string model,
+            string systemPrompt,
+            string userText,
+            double temperature,
+            bool includeThinkingConfig,
+            bool expectDirectionHeader,
+            CancellationToken ct)
+        {
+            try
+            {
+                string url = string.Format(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent",
+                    Uri.EscapeDataString(model));
+
+                string bodyJson = BuildPayloadJson(model, systemPrompt, userText, temperature, includeThinkingConfig);
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = 4 * 1024 * 1024;
+
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url))
+                {
+                    req.Headers.Add("x-goog-api-key", apiKey);
+                    req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+
+                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    {
+                        int statusCode = (int)resp.StatusCode;
+                        string respBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            GeminiResult err = ErrorResult(FormatApiError(serializer, statusCode, respBody));
+                            err.HttpStatusCode = statusCode;
+                            return err;
+                        }
+
+                        string extracted = ExtractResponseText(serializer, respBody);
+                        if (string.IsNullOrWhiteSpace(extracted))
+                        {
+                            return ErrorResult("O Gemini retornou uma resposta vazia. Tente reformular o texto.");
+                        }
+
+                        string trimmed = extracted.Trim();
+                        string detectedDir = null;
+                        if (expectDirectionHeader)
+                        {
+                            if (trimmed.StartsWith("[PT->EN]", StringComparison.OrdinalIgnoreCase))
+                                detectedDir = "PT → EN";
+                            else if (trimmed.StartsWith("[EN->PT]", StringComparison.OrdinalIgnoreCase))
+                                detectedDir = "EN → PT";
+                        }
+
+                        GeminiResult ok = new GeminiResult();
+                        ok.Success = true;
+                        ok.Text = StripDirectionTag(trimmed).Trim();
+                        ok.DetectedDirection = detectedDir;
+                        ok.ModelUsed = model;
+                        return ok;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return ErrorResult("Cancelado.");
+                }
+                return ErrorResult("Tempo esgotado ao conectar no Gemini. Verifique sua internet.");
+            }
+            catch (HttpRequestException)
+            {
+                return ErrorResult("Sem conexão com a internet para consultar o Gemini.");
+            }
+            catch (Exception ex)
+            {
+                return ErrorResult("Erro inesperado: " + ex.Message);
+            }
+        }
+
+        private static string StripDirectionTag(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            string t = text.TrimStart();
+            if (t.StartsWith("[PT->EN]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[EN->PT]", StringComparison.OrdinalIgnoreCase))
+            {
+                return t.Substring(8).TrimStart('\r', '\n', ' ');
+            }
+            return text;
         }
 
         private static string ExtractResponseText(JavaScriptSerializer serializer, string json)
@@ -548,7 +846,15 @@ namespace Tekla
             for (int i = 0; i < parts.Length; i++)
             {
                 Dictionary<string, object> part = parts[i] as Dictionary<string, object>;
-                if (part != null && part.ContainsKey("text") && part["text"] != null)
+                if (part == null) continue;
+
+                // Never leak internal reasoning/thought tokens into output
+                if (part.ContainsKey("thought") && part["thought"] is bool && (bool)part["thought"])
+                {
+                    continue;
+                }
+
+                if (part.ContainsKey("text") && part["text"] != null)
                 {
                     sb.Append(part["text"].ToString());
                 }
