@@ -38,8 +38,26 @@ namespace Tekla
         public double ElapsedSeconds { get; set; }
     }
 
+    public class SpeedBenchmarkResult
+    {
+        public bool Success { get; set; }
+        public string FastestModel { get; set; }
+        public string SecondModel { get; set; }
+        public double FastestSeconds { get; set; }
+        public List<string> AvailableModels { get; set; }
+        public string Summary { get; set; }
+
+        public SpeedBenchmarkResult()
+        {
+            AvailableModels = new List<string>();
+        }
+    }
+
     public class GeminiClient
     {
+        private const int AttemptTimeoutMs = 12000;
+        private const int BenchmarkTimeoutMs = 8000;
+
         private static readonly HttpClient SharedHttp;
         private static readonly HashSet<string> ModelsWithoutThinkingConfig;
         private static readonly object SyncLock;
@@ -50,10 +68,10 @@ namespace Tekla
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.UseNagleAlgorithm = false;
-            ServicePointManager.DefaultConnectionLimit = 10;
+            ServicePointManager.DefaultConnectionLimit = 12;
 
             SharedHttp = new HttpClient();
-            SharedHttp.Timeout = TimeSpan.FromSeconds(30);
+            SharedHttp.Timeout = TimeSpan.FromSeconds(45);
             ModelsWithoutThinkingConfig = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             SyncLock = new object();
         }
@@ -156,55 +174,125 @@ namespace Tekla
                 return ErrorResult("Informe sua chave da API do Gemini.");
             }
 
-            bool preferLite = config == null || config.SpeedProfile != "balanced";
-            List<string> discovered = await DiscoverAvailableModelsAsync(cleanKey, preferLite, ct).ConfigureAwait(false);
-            if (discovered.Count > 0)
+            AppConfig temp = new AppConfig();
+            temp.ApiKey = cleanKey;
+            temp.SpeedProfile = config != null ? config.SpeedProfile : "fast";
+
+            SpeedBenchmarkResult bench = await FindFastestModelAsync(temp, ct).ConfigureAwait(false);
+            if (bench.Success)
             {
-                config.PrimaryModel = discovered[0];
-                config.FallbackModel = discovered.Count > 1 ? discovered[1] : discovered[0];
+                if (config != null)
+                {
+                    config.PrimaryModel = bench.FastestModel;
+                    config.FallbackModel = bench.SecondModel;
+                }
+                GeminiResult ok = new GeminiResult();
+                ok.Success = true;
+                ok.Text = "OK";
+                ok.ModelUsed = bench.FastestModel;
+                ok.ElapsedSeconds = bench.FastestSeconds;
+                return ok;
             }
 
-            AppConfig probe = new AppConfig();
-            probe.ApiKey = cleanKey;
-            probe.SpeedProfile = config.SpeedProfile;
-            probe.PrimaryModel = string.IsNullOrWhiteSpace(config.PrimaryModel) ? AppInfo.DefaultPrimaryModel : config.PrimaryModel;
-            probe.FallbackModel = string.IsNullOrWhiteSpace(config.FallbackModel) ? AppInfo.DefaultFallbackModel : config.FallbackModel;
-
-            GeminiResult res = await GenerateWithFallbackAsync(
-                probe,
-                "Responda apenas: OK",
-                "Teste.",
-                0.0,
-                false,
-                null,
-                null,
-                ct).ConfigureAwait(false);
-
-            if (res.Success)
-            {
-                config.PrimaryModel = probe.PrimaryModel;
-                config.FallbackModel = probe.FallbackModel;
-            }
-
-            return res;
+            return ErrorResult(bench.Summary);
         }
 
-        public async Task<string> RefreshBestModelsAsync(AppConfig config, CancellationToken ct)
+        public async Task<List<string>> ListAvailableModelsAsync(string apiKey, bool preferLite, CancellationToken ct)
         {
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                return new List<string>();
+            }
+            return await DiscoverAvailableModelsAsync(apiKey.Trim(), preferLite, ct).ConfigureAwait(false);
+        }
+
+        public async Task<SpeedBenchmarkResult> FindFastestModelAsync(AppConfig config, CancellationToken ct)
+        {
+            SpeedBenchmarkResult result = new SpeedBenchmarkResult();
             if (config == null || string.IsNullOrWhiteSpace(config.ApiKey))
             {
-                return null;
+                result.Summary = "Informe sua chave da API do Gemini primeiro.";
+                return result;
             }
+
+            string apiKey = config.ApiKey.Trim();
             bool preferLite = config.SpeedProfile != "balanced";
-            List<string> discovered = await DiscoverAvailableModelsAsync(config.ApiKey.Trim(), preferLite, ct).ConfigureAwait(false);
-            if (discovered.Count > 0)
+            List<string> discovered = await DiscoverAvailableModelsAsync(apiKey, preferLite, ct).ConfigureAwait(false);
+            result.AvailableModels = discovered;
+
+            if (discovered.Count == 0)
             {
-                config.PrimaryModel = discovered[0];
-                config.FallbackModel = discovered.Count > 1 ? discovered[1] : discovered[0];
-                ConfigManager.Save(config);
-                return config.PrimaryModel;
+                result.Summary = "Não foi possível listar modelos. Verifique sua chave da API e conexão com a internet.";
+                return result;
             }
-            return null;
+
+            // Race top 4 fast models in parallel to measure real latency on this user's network/account
+            int count = Math.Min(4, discovered.Count);
+            Task<GeminiResult>[] tasks = new Task<GeminiResult>[count];
+            for (int i = 0; i < count; i++)
+            {
+                string modelName = discovered[i];
+                tasks[i] = ProbeModelSpeedAsync(apiKey, modelName, ct);
+            }
+
+            GeminiResult[] responses = await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            List<GeminiResult> winners = new List<GeminiResult>();
+            string firstError = null;
+            for (int i = 0; i < responses.Length; i++)
+            {
+                if (responses[i].Success)
+                {
+                    winners.Add(responses[i]);
+                }
+                else if (firstError == null && !string.IsNullOrWhiteSpace(responses[i].ErrorMessage))
+                {
+                    firstError = responses[i].ErrorMessage;
+                }
+            }
+
+            if (winners.Count == 0)
+            {
+                result.Summary = firstError ?? "Nenhum modelo respondeu dentro do limite de tempo.";
+                return result;
+            }
+
+            winners.Sort(delegate(GeminiResult a, GeminiResult b)
+            {
+                return a.ElapsedSeconds.CompareTo(b.ElapsedSeconds);
+            });
+
+            result.Success = true;
+            result.FastestModel = winners[0].ModelUsed;
+            result.FastestSeconds = winners[0].ElapsedSeconds;
+            result.SecondModel = winners.Count > 1
+                ? winners[1].ModelUsed
+                : (discovered.Count > 1 && discovered[1] != result.FastestModel ? discovered[1] : discovered[0]);
+
+            config.PrimaryModel = result.FastestModel;
+            config.FallbackModel = result.SecondModel;
+            ConfigManager.Save(config);
+
+            string secs = string.Format(System.Globalization.CultureInfo.GetCultureInfo("pt-BR"), "{0:0.0}s", result.FastestSeconds);
+            result.Summary = string.Format("Mais rápido: {0} ({1})", result.FastestModel, secs);
+            return result;
+        }
+
+        private async Task<GeminiResult> ProbeModelSpeedAsync(string apiKey, string model, CancellationToken ct)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                timeoutCts.CancelAfter(BenchmarkTimeoutMs);
+                GeminiResult r = await CallModelSmartAsync(
+                    apiKey, model, "Responda apenas: OK", "Teste.", 0.0, false, false, null, null, timeoutCts.Token, ct).ConfigureAwait(false);
+                r.ElapsedSeconds = sw.Elapsed.TotalSeconds;
+                if (r.Success && string.IsNullOrEmpty(r.ModelUsed))
+                {
+                    r.ModelUsed = model;
+                }
+                return r;
+            }
         }
 
         private static string GetToneInstruction(RewriteTone tone)
@@ -241,7 +329,6 @@ namespace Tekla
             string apiKey = config.ApiKey.Trim();
             bool preferLite = config.SpeedProfile != "balanced";
 
-            // If primary model is empty (e.g., migrated from slow model), auto-discover fastest active model first
             if (string.IsNullOrWhiteSpace(config.PrimaryModel))
             {
                 List<string> initialModels = await DiscoverAvailableModelsAsync(apiKey, preferLite, ct).ConfigureAwait(false);
@@ -253,40 +340,57 @@ namespace Tekla
                 }
                 else
                 {
-                    config.PrimaryModel = AppInfo.DefaultPrimaryModel;
-                    config.FallbackModel = AppInfo.DefaultFallbackModel;
+                    return ErrorResult("Não foi possível listar modelos do Gemini. Verifique sua conexão e chave da API.");
                 }
             }
 
             string primary = config.PrimaryModel.Trim();
-            string fallback = string.IsNullOrWhiteSpace(config.FallbackModel)
-                ? AppInfo.DefaultFallbackModel
-                : config.FallbackModel.Trim();
+            string fallback = string.IsNullOrWhiteSpace(config.FallbackModel) ? "" : config.FallbackModel.Trim();
 
-            GeminiResult first = await CallModelSmartAsync(
-                apiKey, primary, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
+            bool wantStream = onPartialText != null;
+
+            // Attempt 1: Primary model (with 12s timeout so slow/stalled endpoints never hang for 30s)
+            GeminiResult first = await RunAttemptWithTimeoutAsync(
+                apiKey, primary, systemPrompt, userText, temperature, expectDirectionHeader, wantStream, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
             if (first.Success)
             {
                 first.ElapsedSeconds = sw.Elapsed.TotalSeconds;
                 return first;
             }
 
-            if (first.HttpStatusCode == 400 || first.HttpStatusCode == 401 || first.HttpStatusCode == 403)
+            if (ct.IsCancellationRequested || first.HttpStatusCode == 400 || first.HttpStatusCode == 401 || first.HttpStatusCode == 403)
             {
                 return first;
             }
 
+            // If streaming timed out on the primary model, retry primary once via direct non-streaming POST in case SSE is buffered by firewall/AV
             GeminiResult lastError = first;
-            if ((first.HttpStatusCode == 429 || first.HttpStatusCode == 503 || first.HttpStatusCode == 404) &&
-                !string.Equals(primary, fallback, StringComparison.OrdinalIgnoreCase))
+            if (first.HttpStatusCode == 408 && wantStream)
             {
-                GeminiResult second = await CallModelSmartAsync(
-                    apiKey, fallback, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
+                GeminiResult directRetry = await RunAttemptWithTimeoutAsync(
+                    apiKey, primary, systemPrompt, userText, temperature, expectDirectionHeader, false, null, null, ct).ConfigureAwait(false);
+                if (directRetry.Success)
+                {
+                    directRetry.ElapsedSeconds = sw.Elapsed.TotalSeconds;
+                    return directRetry;
+                }
+                lastError = directRetry;
+            }
+
+            // Attempt 2: Fallback model on 404, 408 (timeout), 429 (quota), 503 (overload)
+            bool retryable = lastError.HttpStatusCode == 404 || lastError.HttpStatusCode == 408 ||
+                             lastError.HttpStatusCode == 429 || lastError.HttpStatusCode == 503;
+
+            if (retryable && !string.IsNullOrEmpty(fallback) && !string.Equals(primary, fallback, StringComparison.OrdinalIgnoreCase))
+            {
+                GeminiResult second = await RunAttemptWithTimeoutAsync(
+                    apiKey, fallback, systemPrompt, userText, temperature, expectDirectionHeader, false, null, null, ct).ConfigureAwait(false);
                 if (second.Success)
                 {
-                    if (first.HttpStatusCode == 404)
+                    if (first.HttpStatusCode == 404 || first.HttpStatusCode == 408)
                     {
                         config.PrimaryModel = fallback;
+                        config.FallbackModel = primary;
                         ConfigManager.Save(config);
                     }
                     second.ElapsedSeconds = sw.Elapsed.TotalSeconds;
@@ -295,11 +399,12 @@ namespace Tekla
                 lastError = second;
             }
 
-            if (lastError.HttpStatusCode == 404 || lastError.HttpStatusCode == 429 || lastError.HttpStatusCode == 503)
+            // Attempt 3: Auto-discover another active fast model
+            if (retryable)
             {
                 List<string> discovered = await DiscoverAvailableModelsAsync(apiKey, preferLite, ct).ConfigureAwait(false);
                 int tried = 0;
-                for (int i = 0; i < discovered.Count && tried < 4; i++)
+                for (int i = 0; i < discovered.Count && tried < 3; i++)
                 {
                     string candidate = discovered[i];
                     if (string.Equals(candidate, primary, StringComparison.OrdinalIgnoreCase) ||
@@ -309,8 +414,8 @@ namespace Tekla
                     }
 
                     tried++;
-                    GeminiResult attempt = await CallModelSmartAsync(
-                        apiKey, candidate, systemPrompt, userText, temperature, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false);
+                    GeminiResult attempt = await RunAttemptWithTimeoutAsync(
+                        apiKey, candidate, systemPrompt, userText, temperature, expectDirectionHeader, false, null, null, ct).ConfigureAwait(false);
                     if (attempt.Success)
                     {
                         config.PrimaryModel = candidate;
@@ -327,7 +432,7 @@ namespace Tekla
                         return attempt;
                     }
                     lastError = attempt;
-                    if (attempt.HttpStatusCode == 400 || attempt.HttpStatusCode == 401 || attempt.HttpStatusCode == 403)
+                    if (ct.IsCancellationRequested || attempt.HttpStatusCode == 400 || attempt.HttpStatusCode == 401 || attempt.HttpStatusCode == 403)
                     {
                         break;
                     }
@@ -337,6 +442,26 @@ namespace Tekla
             return lastError;
         }
 
+        private async Task<GeminiResult> RunAttemptWithTimeoutAsync(
+            string apiKey,
+            string model,
+            string systemPrompt,
+            string userText,
+            double temperature,
+            bool expectDirectionHeader,
+            bool useStream,
+            Action<string> onPartialText,
+            Action<string> onDirectionDetected,
+            CancellationToken userCt)
+        {
+            using (CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(userCt))
+            {
+                linked.CancelAfter(AttemptTimeoutMs);
+                return await CallModelSmartAsync(
+                    apiKey, model, systemPrompt, userText, temperature, expectDirectionHeader, useStream, onPartialText, onDirectionDetected, linked.Token, userCt).ConfigureAwait(false);
+            }
+        }
+
         private async Task<GeminiResult> CallModelSmartAsync(
             string apiKey,
             string model,
@@ -344,9 +469,11 @@ namespace Tekla
             string userText,
             double temperature,
             bool expectDirectionHeader,
+            bool useStream,
             Action<string> onPartialText,
             Action<string> onDirectionDetected,
-            CancellationToken ct)
+            CancellationToken attemptCt,
+            CancellationToken userCt)
         {
             bool useThinkingConfig;
             lock (SyncLock)
@@ -354,10 +481,9 @@ namespace Tekla
                 useThinkingConfig = !ModelsWithoutThinkingConfig.Contains(model);
             }
 
-            bool useStream = onPartialText != null;
             GeminiResult res = useStream
-                ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false)
-                : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, ct).ConfigureAwait(false);
+                ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, onPartialText, onDirectionDetected, attemptCt, userCt).ConfigureAwait(false)
+                : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, useThinkingConfig, expectDirectionHeader, attemptCt, userCt).ConfigureAwait(false);
 
             // Auto-recover if a specific model rejects thinkingConfig with HTTP 400
             if (!res.Success && useThinkingConfig && res.HttpStatusCode == 400 &&
@@ -369,8 +495,8 @@ namespace Tekla
                     ModelsWithoutThinkingConfig.Add(model);
                 }
                 res = useStream
-                    ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, onPartialText, onDirectionDetected, ct).ConfigureAwait(false)
-                    : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, ct).ConfigureAwait(false);
+                    ? await CallModelStreamAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, onPartialText, onDirectionDetected, attemptCt, userCt).ConfigureAwait(false)
+                    : await CallModelOnceAsync(apiKey, model, systemPrompt, userText, temperature, false, expectDirectionHeader, attemptCt, userCt).ConfigureAwait(false);
             }
 
             return res;
@@ -381,57 +507,61 @@ namespace Tekla
             List<string> results = new List<string>();
             try
             {
-                string url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
-                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+                using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    req.Headers.Add("x-goog-api-key", apiKey);
-                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    timeoutCts.CancelAfter(10000);
+                    string url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
+                    using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
                     {
-                        if (!resp.IsSuccessStatusCode)
+                        req.Headers.Add("x-goog-api-key", apiKey);
+                        using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, timeoutCts.Token).ConfigureAwait(false))
                         {
-                            return results;
-                        }
-
-                        string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        JavaScriptSerializer serializer = new JavaScriptSerializer();
-                        serializer.MaxJsonLength = 4 * 1024 * 1024;
-                        Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-                        if (root == null || !root.ContainsKey("models"))
-                        {
-                            return results;
-                        }
-
-                        object[] models = root["models"] as object[];
-                        if (models == null) return results;
-
-                        List<KeyValuePair<int, string>> scored = new List<KeyValuePair<int, string>>();
-                        for (int i = 0; i < models.Length; i++)
-                        {
-                            Dictionary<string, object> m = models[i] as Dictionary<string, object>;
-                            if (m == null || !m.ContainsKey("name") || m["name"] == null) continue;
-                            if (!SupportsGenerateContent(m)) continue;
-
-                            string id = m["name"].ToString();
-                            if (id.StartsWith("models/", StringComparison.OrdinalIgnoreCase))
+                            if (!resp.IsSuccessStatusCode)
                             {
-                                id = id.Substring(7);
+                                return results;
                             }
 
-                            int score = ScoreTextModel(id, preferLite);
-                            if (score > 0)
+                            string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            JavaScriptSerializer serializer = new JavaScriptSerializer();
+                            serializer.MaxJsonLength = 4 * 1024 * 1024;
+                            Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                            if (root == null || !root.ContainsKey("models"))
                             {
-                                scored.Add(new KeyValuePair<int, string>(score, id));
+                                return results;
                             }
-                        }
 
-                        scored.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b)
-                        {
-                            return b.Key.CompareTo(a.Key);
-                        });
+                            object[] models = root["models"] as object[];
+                            if (models == null) return results;
 
-                        for (int i = 0; i < scored.Count; i++)
-                        {
-                            results.Add(scored[i].Value);
+                            List<KeyValuePair<int, string>> scored = new List<KeyValuePair<int, string>>();
+                            for (int i = 0; i < models.Length; i++)
+                            {
+                                Dictionary<string, object> m = models[i] as Dictionary<string, object>;
+                                if (m == null || !m.ContainsKey("name") || m["name"] == null) continue;
+                                if (!SupportsGenerateContent(m)) continue;
+
+                                string id = m["name"].ToString();
+                                if (id.StartsWith("models/", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    id = id.Substring(7);
+                                }
+
+                                int score = ScoreTextModel(id, preferLite);
+                                if (score > 0)
+                                {
+                                    scored.Add(new KeyValuePair<int, string>(score, id));
+                                }
+                            }
+
+                            scored.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b)
+                            {
+                                return b.Key.CompareTo(a.Key);
+                            });
+
+                            for (int i = 0; i < scored.Count; i++)
+                            {
+                                results.Add(scored[i].Value);
+                            }
                         }
                     }
                 }
@@ -474,15 +604,15 @@ namespace Tekla
                 if (lower.Contains(blocked[i])) return 0;
             }
 
-            // Tier by speed class FIRST so heavy reasoning models never outrank fast Flash/Lite models
+            // Tier by speed class FIRST
             int tierScore;
             if (lower.Contains("flash-lite"))
             {
-                tierScore = preferLite ? 1200 : 1020;
+                tierScore = preferLite ? 1200 : 1040;
             }
             else if (lower.Contains("flash"))
             {
-                tierScore = preferLite ? 1050 : 1200;
+                tierScore = preferLite ? 1060 : 1200;
             }
             else if (lower.Contains("hydrogen"))
             {
@@ -494,7 +624,6 @@ namespace Tekla
             }
             else if (lower.Contains("pro") || lower.Contains("neon") || lower.Contains("carbon") || lower.Contains("ultra"))
             {
-                // Heavy reasoning models: only as absolute last resort
                 tierScore = 150;
             }
             else
@@ -502,7 +631,6 @@ namespace Tekla
                 tierScore = 500;
             }
 
-            // Version bonus within same speed tier
             int versionScore = 0;
             Match match = Regex.Match(lower, @"gemini-(\d+)(?:\.(\d+))?");
             if (match.Success)
@@ -511,15 +639,16 @@ namespace Tekla
                 int minor = 0;
                 int.TryParse(match.Groups[1].Value, out major);
                 if (match.Groups[2].Success) int.TryParse(match.Groups[2].Value, out minor);
-                versionScore = (major * 25) + (minor * 3);
+                versionScore = (major * 20) + (minor * 3);
             }
 
             int score = tierScore + versionScore;
 
-            if (lower.EndsWith("-latest")) score += 12;
-            if (lower.Contains("preview")) score -= 6;
-            if (lower.Contains("exp")) score -= 18;
-            if (Regex.IsMatch(lower, @"-\d{3}$")) score -= 10;
+            // Strongly prefer stable production models over preview/experimental models (often slow on free tier)
+            if (lower.EndsWith("-latest")) score += 10;
+            if (lower.Contains("preview")) score -= 85;
+            if (lower.Contains("exp")) score -= 120;
+            if (Regex.IsMatch(lower, @"-\d{3}$")) score -= 12;
 
             return score;
         }
@@ -583,7 +712,7 @@ namespace Tekla
                 cfg["thinkingBudget"] = 0;
                 return cfg;
             }
-            if (lower.Contains("gemini-3") || lower.Contains("gemini-4") || lower.Contains("flash"))
+            if (lower.Contains("gemini-3") || lower.Contains("gemini-4"))
             {
                 Dictionary<string, object> cfg = new Dictionary<string, object>();
                 cfg["thinkingLevel"] = "MINIMAL";
@@ -602,7 +731,8 @@ namespace Tekla
             bool expectDirectionHeader,
             Action<string> onPartialText,
             Action<string> onDirectionDetected,
-            CancellationToken ct)
+            CancellationToken attemptCt,
+            CancellationToken userCt)
         {
             try
             {
@@ -619,7 +749,7 @@ namespace Tekla
                     req.Headers.Add("x-goog-api-key", apiKey);
                     req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
 
-                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, attemptCt).ConfigureAwait(false))
                     {
                         int statusCode = (int)resp.StatusCode;
                         if (!resp.IsSuccessStatusCode)
@@ -634,13 +764,16 @@ namespace Tekla
                         string detectedDir = null;
                         bool headerResolved = !expectDirectionHeader;
 
+                        // IMPORTANT on .NET Framework 4.x: never use reader.EndOfStream on async network streams;
+                        // read lines cleanly until null with a small buffer so chunks flush immediately.
                         using (Stream stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                        using (CancellationTokenRegistration ctr = attemptCt.Register(delegate { try { stream.Close(); } catch { } }))
+                        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, false, 256))
                         {
-                            while (!reader.EndOfStream)
+                            string line;
+                            while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
                             {
-                                ct.ThrowIfCancellationRequested();
-                                string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                                attemptCt.ThrowIfCancellationRequested();
                                 if (string.IsNullOrWhiteSpace(line)) continue;
                                 if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
 
@@ -658,7 +791,6 @@ namespace Tekla
                                     string trimmedStart = currentRaw.TrimStart();
                                     if (trimmedStart.Length < 8 && trimmedStart.StartsWith("["))
                                     {
-                                        // Wait for complete [PT->EN] or [EN->PT] tag before streaming
                                         continue;
                                     }
 
@@ -694,7 +826,9 @@ namespace Tekla
                         string finalRaw = rawBuilder.ToString().Trim();
                         if (string.IsNullOrWhiteSpace(finalRaw))
                         {
-                            return ErrorResult("O Gemini retornou uma resposta vazia. Tente reformular o texto.");
+                            GeminiResult emptyErr = ErrorResult("Resposta vazia do modelo " + model + ".");
+                            emptyErr.HttpStatusCode = 503;
+                            return emptyErr;
                         }
 
                         if (expectDirectionHeader && string.IsNullOrEmpty(detectedDir))
@@ -714,21 +848,23 @@ namespace Tekla
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (Exception ex)
             {
-                if (ct.IsCancellationRequested)
+                if (userCt.IsCancellationRequested)
                 {
                     return ErrorResult("Cancelado.");
                 }
-                return ErrorResult("Tempo esgotado ao conectar no Gemini. Verifique sua internet.");
-            }
-            catch (HttpRequestException)
-            {
-                return ErrorResult("Sem conexão com a internet para consultar o Gemini.");
-            }
-            catch (Exception ex)
-            {
-                return ErrorResult("Erro inesperado: " + ex.Message);
+                if (attemptCt.IsCancellationRequested || ex is OperationCanceledException || ex is ObjectDisposedException)
+                {
+                    GeminiResult timeout = ErrorResult("Tempo esgotado no modelo " + model + ". Clique em 'Testar mais rápido' nas Configurações.");
+                    timeout.HttpStatusCode = 408;
+                    return timeout;
+                }
+                if (ex is HttpRequestException)
+                {
+                    return ErrorResult("Sem conexão com a internet para consultar o Gemini.");
+                }
+                return ErrorResult("Erro inesperado (" + model + "): " + ex.Message);
             }
         }
 
@@ -740,7 +876,8 @@ namespace Tekla
             double temperature,
             bool includeThinkingConfig,
             bool expectDirectionHeader,
-            CancellationToken ct)
+            CancellationToken attemptCt,
+            CancellationToken userCt)
         {
             try
             {
@@ -757,7 +894,7 @@ namespace Tekla
                     req.Headers.Add("x-goog-api-key", apiKey);
                     req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
 
-                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    using (HttpResponseMessage resp = await SharedHttp.SendAsync(req, attemptCt).ConfigureAwait(false))
                     {
                         int statusCode = (int)resp.StatusCode;
                         string respBody = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -772,7 +909,9 @@ namespace Tekla
                         string extracted = ExtractResponseText(serializer, respBody);
                         if (string.IsNullOrWhiteSpace(extracted))
                         {
-                            return ErrorResult("O Gemini retornou uma resposta vazia. Tente reformular o texto.");
+                            GeminiResult emptyErr = ErrorResult("Resposta vazia do modelo " + model + ".");
+                            emptyErr.HttpStatusCode = 503;
+                            return emptyErr;
                         }
 
                         string trimmed = extracted.Trim();
@@ -794,21 +933,23 @@ namespace Tekla
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (Exception ex)
             {
-                if (ct.IsCancellationRequested)
+                if (userCt.IsCancellationRequested)
                 {
                     return ErrorResult("Cancelado.");
                 }
-                return ErrorResult("Tempo esgotado ao conectar no Gemini. Verifique sua internet.");
-            }
-            catch (HttpRequestException)
-            {
-                return ErrorResult("Sem conexão com a internet para consultar o Gemini.");
-            }
-            catch (Exception ex)
-            {
-                return ErrorResult("Erro inesperado: " + ex.Message);
+                if (attemptCt.IsCancellationRequested || ex is OperationCanceledException)
+                {
+                    GeminiResult timeout = ErrorResult("Tempo esgotado no modelo " + model + ". Clique em 'Testar mais rápido' nas Configurações.");
+                    timeout.HttpStatusCode = 408;
+                    return timeout;
+                }
+                if (ex is HttpRequestException)
+                {
+                    return ErrorResult("Sem conexão com a internet para consultar o Gemini.");
+                }
+                return ErrorResult("Erro inesperado (" + model + "): " + ex.Message);
             }
         }
 
@@ -848,7 +989,6 @@ namespace Tekla
                 Dictionary<string, object> part = parts[i] as Dictionary<string, object>;
                 if (part == null) continue;
 
-                // Never leak internal reasoning/thought tokens into output
                 if (part.ContainsKey("thought") && part["thought"] is bool && (bool)part["thought"])
                 {
                     continue;

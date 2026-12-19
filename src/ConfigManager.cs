@@ -106,7 +106,6 @@ namespace Tekla
         {
             if (string.IsNullOrWhiteSpace(model)) return true;
             string lower = model.ToLowerInvariant();
-            if (lower.StartsWith("gemini-2.5")) return true;
             if (lower.Contains("-pro") || lower.Contains("carbon") ||
                 lower.Contains("neon") || lower.Contains("ultra") ||
                 lower.Contains("argon"))

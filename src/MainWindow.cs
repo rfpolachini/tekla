@@ -129,6 +129,7 @@ namespace Tekla
         private Button _btnThemeGraphite;
         private Button _btnSpeedFast;
         private Button _btnSpeedBalanced;
+        private Button _btnBenchmarkSpeed;
         private CheckBox _chkCloseOnCopy;
         private CheckBox _chkStartup;
         private TextBlock _settingsUpdateStatus;
@@ -1256,16 +1257,20 @@ namespace Tekla
             prefsGrid.Children.Add(themeCol);
             body.Children.Add(prefsGrid);
 
-            // 3b. Speed profile
+            // 3b. Speed profile + live speed benchmark
             body.Children.Add(CreateSectionTitle("Velocidade da IA"));
             StackPanel speedRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
-            _btnSpeedFast = CreateKeycapChip("Ultrarrápido (Flash-Lite)");
+            _btnSpeedFast = CreateKeycapChip("Ultrarrápido");
             _btnSpeedFast.Click += async delegate { await SelectSpeedProfileAsync("fast"); };
-            _btnSpeedBalanced = CreateKeycapChip("Equilibrado (Flash)");
-            _btnSpeedBalanced.Margin = new Thickness(0);
+            _btnSpeedBalanced = CreateKeycapChip("Equilibrado");
             _btnSpeedBalanced.Click += async delegate { await SelectSpeedProfileAsync("balanced"); };
+            _btnBenchmarkSpeed = CreateFlatButton("Testar mais rápido", 11.5, new Thickness(10, 5, 10, 5), 7);
+            _btnBenchmarkSpeed.Tag = "ChipButton";
+            _btnBenchmarkSpeed.ToolTip = "Mede a velocidade real dos modelos da sua chave e escolhe o mais rápido";
+            _btnBenchmarkSpeed.Click += async delegate { await RunSpeedBenchmarkAsync(); };
             speedRow.Children.Add(_btnSpeedFast);
             speedRow.Children.Add(_btnSpeedBalanced);
+            speedRow.Children.Add(_btnBenchmarkSpeed);
             body.Children.Add(speedRow);
 
             // 4. Behavior checkboxes
@@ -1674,17 +1679,39 @@ namespace Tekla
             _config.PrimaryModel = "";
             _config.FallbackModel = "";
             UpdateSettingsSpeedChips();
+            await RunSpeedBenchmarkAsync();
+        }
 
-            if (!string.IsNullOrWhiteSpace(_config.ApiKey))
+        private async Task RunSpeedBenchmarkAsync()
+        {
+            string key = _settingsKeyBox.Password != null ? _settingsKeyBox.Password.Trim() : _config.ApiKey;
+            if (string.IsNullOrWhiteSpace(key))
             {
-                _settingsKeyStatus.Foreground = _theme.InkSecondary;
-                _settingsKeyStatus.Text = "Selecionando melhor modelo para este modo...";
-                string chosen = await _gemini.RefreshBestModelsAsync(_config, CancellationToken.None);
-                if (!string.IsNullOrEmpty(chosen))
-                {
-                    _settingsKeyStatus.Foreground = _theme.StatusReady;
-                    _settingsKeyStatus.Text = "Modelo ativo: " + _config.PrimaryModel + " (reserva: " + _config.FallbackModel + ")";
-                }
+                _settingsKeyStatus.Foreground = _theme.StatusError;
+                _settingsKeyStatus.Text = "Informe sua chave da API do Gemini antes de testar.";
+                return;
+            }
+
+            _config.ApiKey = key;
+            _btnBenchmarkSpeed.IsEnabled = false;
+            _btnTestKey.IsEnabled = false;
+            _settingsKeyStatus.Foreground = _theme.InkSecondary;
+            _settingsKeyStatus.Text = "Testando velocidade dos modelos ativos na sua chave...";
+
+            SpeedBenchmarkResult bench = await _gemini.FindFastestModelAsync(_config, CancellationToken.None);
+
+            _btnBenchmarkSpeed.IsEnabled = true;
+            _btnTestKey.IsEnabled = true;
+
+            if (bench.Success)
+            {
+                _settingsKeyStatus.Foreground = _theme.StatusReady;
+                _settingsKeyStatus.Text = bench.Summary + " · reserva: " + _config.FallbackModel;
+            }
+            else
+            {
+                _settingsKeyStatus.Foreground = _theme.StatusError;
+                _settingsKeyStatus.Text = bench.Summary;
             }
         }
 

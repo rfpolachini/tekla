@@ -5,6 +5,16 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ---
 
+## [1.0.4] - 2026-12-19
+
+### Corrigido e Melhorado
+- **Correção definitiva de "Tempo esgotado ao conectar no Gemini":** removido o uso de `StreamReader.EndOfStream` que travava a leitura do fluxo SSE no .NET Framework 4.x do Windows, substituído por leitura assíncrona com buffer reduzido e cancelamento limpo.
+- **Timeout rápido (12s) com fallback automático:** se o streaming travar por proxy/antivírus ou o modelo principal demorar, o Tekla tenta automaticamente via POST direto e alterna para o modelo reserva mais rápido em vez de travar 30s.
+- **Prioridade para modelos estáveis:** o ranking automático agora prioriza modelos estáveis de produção sobre versões `preview`/`exp` (que frequentemente sofrem lentidão na camada gratuita).
+- **Novo botão "Testar mais rápido" nas Configurações:** testa em paralelo os modelos disponíveis na sua chave, mede o tempo real de resposta e fixa automaticamente o mais veloz.
+
+---
+
 ## [1.0.3] - 2026-12-19
 
 ### Performance e Melhorias
