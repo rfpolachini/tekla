@@ -5,15 +5,15 @@
 [assembly: AssemblyCompany("Rafael Polachini")]
 [assembly: AssemblyProduct("Tekla")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Rafael Polachini")]
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 namespace Tekla
 {
     public static class AppInfo
     {
         public const string Name = "Tekla";
-        public const string Version = "1.0.4";
+        public const string Version = "1.0.5";
         public const string DefaultGitHubRepo = "rfpolachini/tekla";
         public const string DefaultPrimaryModel = "";
         public const string DefaultFallbackModel = "";

@@ -24,14 +24,22 @@ namespace Tekla
     public static class UpdateService
     {
         private static readonly HttpClient Http;
+        private static readonly HttpClient NoRedirectHttp;
 
         static UpdateService()
         {
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+
             Http = new HttpClient();
-            Http.Timeout = TimeSpan.FromSeconds(20);
+            Http.Timeout = TimeSpan.FromSeconds(15);
             Http.DefaultRequestHeaders.Add("User-Agent", AppInfo.Name + "/" + AppInfo.Version);
             Http.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
+
+            HttpClientHandler noRedirectHandler = new HttpClientHandler();
+            noRedirectHandler.AllowAutoRedirect = false;
+            NoRedirectHttp = new HttpClient(noRedirectHandler);
+            NoRedirectHttp.Timeout = TimeSpan.FromSeconds(15);
+            NoRedirectHttp.DefaultRequestHeaders.Add("User-Agent", AppInfo.Name + "/" + AppInfo.Version);
         }
 
         public static async Task<UpdateInfo> CheckForUpdateAsync(string repo)
@@ -45,74 +53,166 @@ namespace Tekla
                 return result;
             }
 
+            string cleanRepo = repo.Trim();
+
             try
             {
-                string url = string.Format("https://api.github.com/repos/{0}/releases/latest", repo.Trim());
-                using (HttpResponseMessage resp = await Http.GetAsync(url).ConfigureAwait(false))
+                // Primary check via github.com/releases/latest redirect (immune to api.github.com 60 req/h IP rate limits / HTTP 403)
+                string latestWebUrl = string.Format("https://github.com/{0}/releases/latest", cleanRepo);
+                using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, latestWebUrl))
+                using (HttpResponseMessage resp = await NoRedirectHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
                 {
+                    int code = (int)resp.StatusCode;
+                    if (code >= 300 && code < 400 && resp.Headers.Location != null)
+                    {
+                        string loc = resp.Headers.Location.ToString();
+                        string tag = ExtractTagFromReleaseUrl(loc);
+                        if (!string.IsNullOrEmpty(tag))
+                        {
+                            string cleanLatest = tag.TrimStart('v', 'V').Trim();
+                            result.LatestVersion = cleanLatest;
+                            result.HtmlUrl = loc.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                                ? loc
+                                : "https://github.com" + loc;
+                            result.DownloadUrl = string.Format(
+                                "https://github.com/{0}/releases/download/{1}/Tekla.exe",
+                                cleanRepo,
+                                Uri.EscapeDataString(tag));
+
+                            Version currentVer;
+                            Version latestVer;
+                            if (TryParseSemVer(AppInfo.Version, out currentVer) && TryParseSemVer(cleanLatest, out latestVer))
+                            {
+                                result.IsAvailable = latestVer > currentVer;
+                            }
+
+                            if (result.IsAvailable)
+                            {
+                                // Best-effort enrichment of release notes (never fails the update if api.github.com is rate-limited)
+                                await TryEnrichFromApiAsync(cleanRepo, result).ConfigureAwait(false);
+                            }
+
+                            return result;
+                        }
+                    }
+
                     if (resp.StatusCode == HttpStatusCode.NotFound)
                     {
                         result.ErrorMessage = "Nenhuma release publicada ainda neste repositório.";
                         return result;
                     }
-                    if (!resp.IsSuccessStatusCode)
-                    {
-                        result.ErrorMessage = string.Format("Não foi possível consultar o GitHub (HTTP {0}).", (int)resp.StatusCode);
-                        return result;
-                    }
-
-                    string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    JavaScriptSerializer serializer = new JavaScriptSerializer();
-                    Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-                    if (root == null)
-                    {
-                        result.ErrorMessage = "Resposta inválida da API do GitHub.";
-                        return result;
-                    }
-
-                    string tag = root.ContainsKey("tag_name") && root["tag_name"] != null ? root["tag_name"].ToString() : "";
-                    string cleanLatest = tag.TrimStart('v', 'V').Trim();
-                    result.LatestVersion = cleanLatest;
-                    result.ReleaseNotes = root.ContainsKey("body") && root["body"] != null ? root["body"].ToString().Trim() : "";
-                    result.HtmlUrl = root.ContainsKey("html_url") && root["html_url"] != null ? root["html_url"].ToString() : "";
-
-                    if (root.ContainsKey("assets"))
-                    {
-                        object[] assets = root["assets"] as object[];
-                        if (assets != null)
-                        {
-                            for (int i = 0; i < assets.Length; i++)
-                            {
-                                Dictionary<string, object> asset = assets[i] as Dictionary<string, object>;
-                                if (asset == null) continue;
-                                string name = asset.ContainsKey("name") && asset["name"] != null ? asset["name"].ToString() : "";
-                                string dl = asset.ContainsKey("browser_download_url") && asset["browser_download_url"] != null
-                                    ? asset["browser_download_url"].ToString()
-                                    : "";
-                                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
-                                {
-                                    result.DownloadUrl = dl;
-                                    if (string.Equals(name, "Tekla.exe", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Version currentVer;
-                    Version latestVer;
-                    if (TryParseSemVer(AppInfo.Version, out currentVer) && TryParseSemVer(cleanLatest, out latestVer))
-                    {
-                        result.IsAvailable = latestVer > currentVer && !string.IsNullOrEmpty(result.DownloadUrl);
-                    }
-                    return result;
                 }
+
+                // Fallback to GitHub REST API if redirect did not return a tag
+                return await CheckViaApiFallbackAsync(cleanRepo).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 result.ErrorMessage = "Falha ao verificar atualizações: " + ex.Message;
+                return result;
+            }
+        }
+
+        private static string ExtractTagFromReleaseUrl(string location)
+        {
+            if (string.IsNullOrWhiteSpace(location)) return null;
+            const string marker = "/releases/tag/";
+            int idx = location.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            string tag = location.Substring(idx + marker.Length).Trim();
+            int q = tag.IndexOfAny(new char[] { '?', '#', '/' });
+            if (q >= 0) tag = tag.Substring(0, q);
+            return Uri.UnescapeDataString(tag);
+        }
+
+        private static async Task TryEnrichFromApiAsync(string cleanRepo, UpdateInfo info)
+        {
+            try
+            {
+                string url = string.Format("https://api.github.com/repos/{0}/releases/latest", cleanRepo);
+                using (HttpResponseMessage resp = await Http.GetAsync(url).ConfigureAwait(false))
+                {
+                    if (!resp.IsSuccessStatusCode) return;
+                    string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    JavaScriptSerializer serializer = new JavaScriptSerializer();
+                    Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                    if (root != null && root.ContainsKey("body") && root["body"] != null)
+                    {
+                        info.ReleaseNotes = root["body"].ToString().Trim();
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore API rate limit / transient errors gracefully
+            }
+        }
+
+        private static async Task<UpdateInfo> CheckViaApiFallbackAsync(string cleanRepo)
+        {
+            UpdateInfo result = new UpdateInfo();
+            result.IsAvailable = false;
+
+            string url = string.Format("https://api.github.com/repos/{0}/releases/latest", cleanRepo);
+            using (HttpResponseMessage resp = await Http.GetAsync(url).ConfigureAwait(false))
+            {
+                if (resp.StatusCode == HttpStatusCode.NotFound)
+                {
+                    result.ErrorMessage = "Nenhuma release publicada ainda neste repositório.";
+                    return result;
+                }
+                if (!resp.IsSuccessStatusCode)
+                {
+                    result.ErrorMessage = string.Format("Não foi possível consultar o GitHub (HTTP {0}).", (int)resp.StatusCode);
+                    return result;
+                }
+
+                string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null)
+                {
+                    result.ErrorMessage = "Resposta inválida da API do GitHub.";
+                    return result;
+                }
+
+                string tag = root.ContainsKey("tag_name") && root["tag_name"] != null ? root["tag_name"].ToString() : "";
+                string cleanLatest = tag.TrimStart('v', 'V').Trim();
+                result.LatestVersion = cleanLatest;
+                result.ReleaseNotes = root.ContainsKey("body") && root["body"] != null ? root["body"].ToString().Trim() : "";
+                result.HtmlUrl = root.ContainsKey("html_url") && root["html_url"] != null ? root["html_url"].ToString() : "";
+
+                if (root.ContainsKey("assets"))
+                {
+                    object[] assets = root["assets"] as object[];
+                    if (assets != null)
+                    {
+                        for (int i = 0; i < assets.Length; i++)
+                        {
+                            Dictionary<string, object> asset = assets[i] as Dictionary<string, object>;
+                            if (asset == null) continue;
+                            string name = asset.ContainsKey("name") && asset["name"] != null ? asset["name"].ToString() : "";
+                            string dl = asset.ContainsKey("browser_download_url") && asset["browser_download_url"] != null
+                                ? asset["browser_download_url"].ToString()
+                                : "";
+                            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                            {
+                                result.DownloadUrl = dl;
+                                if (string.Equals(name, "Tekla.exe", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Version currentVer;
+                Version latestVer;
+                if (TryParseSemVer(AppInfo.Version, out currentVer) && TryParseSemVer(cleanLatest, out latestVer))
+                {
+                    result.IsAvailable = latestVer > currentVer && !string.IsNullOrEmpty(result.DownloadUrl);
+                }
                 return result;
             }
         }

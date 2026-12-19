@@ -5,6 +5,13 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ---
 
+## [1.0.5] - 2026-12-19
+
+### Corrigido
+- **Erro `HTTP 403` ao verificar atualizações no GitHub:** a consulta principal agora usa o redirecionamento direto de `github.com/{repo}/releases/latest` (sem o limite de 60 requisições/hora por IP compartilhado da API REST `api.github.com`), mantendo as notas de lançamento como enriquecimento opcional.
+
+---
+
 ## [1.0.4] - 2026-12-19
 
 ### Corrigido e Melhorado
